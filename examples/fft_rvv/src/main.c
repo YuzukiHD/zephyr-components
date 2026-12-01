@@ -5,8 +5,9 @@
  */
 
 /*
- * FFT demo: computes a 1024-point complex FFT three ways and checks the
- * results against known spectra, then times the scalar and RVV kernels.
+ * This application computes a 1024-point complex FFT with a scalar and an
+ * RVV implementation, verifies both against known spectra, and measures
+ * their execution time.
  */
 
 #include <string.h>
@@ -25,7 +26,7 @@ static float work_re[N], work_im[N];
 static float ref_re[N], ref_im[N];
 static float out_re[N], out_im[N];
 
-/* results the timing loop must not let the optimizer drop */
+/* results retained to prevent dead-code elimination */
 static volatile float sink_re, sink_im;
 
 typedef void (*fft_fn)(float *, float *, int);

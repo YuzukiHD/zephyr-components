@@ -5,10 +5,11 @@
  */
 
 /*
- * Small float helpers for the FFT demo. Zephyr's minimal libc has no libm,
- * so the twiddle generation and the error checks carry their own sin, cos,
- * sqrt and abs. The polynomials are the Taylor series reduced to
- * [-pi/2, pi/2]; the truncation error is below the float epsilon there.
+ * Float helpers for the FFT example. The minimal libc used by the Zephyr
+ * port does not provide libm, so the twiddle generation and the error
+ * checks use local implementations of sin, cos, sqrt and abs. The sine and
+ * cosine polynomials are Taylor series reduced to [-pi/2, pi/2]; the
+ * truncation error is below the float epsilon in that interval.
  */
 
 #ifndef FFT_MATH_H_

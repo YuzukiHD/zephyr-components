@@ -17,8 +17,8 @@
  * Both paths use e32, m4: one vector holds 16 floats. The vector products
  * are written as separate multiply and add/subtract operations. The fused
  * multiply-add intrinsics (__riscv_vfmacc_* / __riscv_vfmsac_*) compiled to
- * the matching instructions but produced wrong spectra on this C907 with
- * the XuanTie 14.1.1 toolchain, so they are not used here.
+ * the matching instructions but produced incorrect results on this C907
+ * with the XuanTie 14.1.1 toolchain, so they are not used here.
  */
 
 #include <riscv_vector.h>

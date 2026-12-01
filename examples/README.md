@@ -14,6 +14,7 @@ example and the board output is in the documentation (`dev/zephyr/` in YuzukiNek
 | `mp4_api` | the MP4 demuxer (with a short clip) |
 | `aic8800_wifi_api`, `aic8800_bt_api` | WiFi and Bluetooth of the AIC8800 |
 | `lvgl_hello` | a minimal LVGL user interface with a button |
+| `fft_rvv` | 1024-point complex FFT with scalar and RVV kernels, checked against known spectra and timed on the board |
 
 Build from the west workspace, with the board name `yuzukineko`:
 
@@ -22,5 +23,7 @@ Build from the west workspace, with the board name `yuzukineko`:
 west build -b yuzukineko -d build/gpio zephyr-components/examples/gpio_api
 ```
 
-Download `build/gpio/zephyr/zephyr.bin` as described in the documentation (`xfel ddr f101-s3`,
-`xfel write 0x40000000 zephyr.bin`, `xfel exec 0x40000000`). The console is UART1 (PB0/PB1), 115200 8N1.
+Download `build/gpio/zephyr/zephyr.bin` as described in the documentation: run the board's SyterKit
+`init_psram_efex_<board>.bin` helper at `0x20000`, then `xfel write 0x40000000 zephyr.bin` and
+`xfel exec 0x40000000`. Do not use `xfel ddr` (only the F101S3 table, wrong for F101S4). The console
+is UART1 (PB0/PB1), 115200 8N1.

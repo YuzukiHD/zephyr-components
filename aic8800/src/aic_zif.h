@@ -53,6 +53,7 @@ const uint8_t *aicz_wifi_mac(void);
 
 int aicz_p2p_start(const char *name, const char *passphrase, uint16_t rtsp_port);
 int aicz_p2p_accept(void);
+bool aicz_teardown_pending(void);
 
 /** The interface after the driver was stopped */
 void aicz_zif_down(void);

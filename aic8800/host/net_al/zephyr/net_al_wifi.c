@@ -30,6 +30,7 @@
 
 static bool wifi_started;
 static bool p2p_active;
+static bool teardown_pending;
 static uint8_t last_ssid[33];
 static uint8_t last_ssid_len;
 
@@ -54,18 +55,63 @@ static void wifi_event(AIC_WIFI_EVENT event, aic_wifi_event_data *data)
  */
 static K_MUTEX_DEFINE(start_lock);
 
+extern void aic_mem_stats(size_t *used, size_t *peak);
+extern void aic_mem_release(void);
+extern void aic_state_save_initial(void);
+extern void aic_state_reset(void);
+extern bool aic_sdio_quiesce(int timeout_ms);
+extern void aic_sdio_irq_off(void);
+extern void aic_bt_reset_assert(void);
+extern void platform_pwr_en_pin_set(bool en);
+
+static int teardown_chip_locked(void)
+{
+    size_t used, peak;
+
+    /* stop new SDIO requests and wait for any in-flight SDHC op to release its lock */
+    if (!aic_sdio_quiesce(2000)) {
+        teardown_pending = true;
+        AIC_LOG_PRINTF("teardown deferred: SDIO bus quiesce timed out\n");
+        return -ETIMEDOUT;
+    }
+    rtos_al_shutdown();
+    /* ensure the card interrupt stays disabled after all driver tasks have stopped */
+    aic_sdio_irq_off();
+    platform_pwr_en_pin_set(false);
+#ifdef CONFIG_AIC8800_BT
+    aic_bt_reset_assert();
+#endif
+    aic_mem_stats(&used, &peak);
+    AIC_LOG_PRINTF("stopped, the driver had %u KiB allocated (at most %u KiB)\n",
+                   (unsigned int)(used / 1024), (unsigned int)(peak / 1024));
+    /* the static data of the driver as it was at the boot, then the memory back to the arena */
+    aic_state_reset();
+    wifi_started = false;
+    p2p_active = false;
+    teardown_pending = false;
+    aic_mem_release();
+    return 0;
+}
+
 int aicz_wifi_start(void)
 {
     int ret = 0;
 
     k_mutex_lock(&start_lock, K_FOREVER);
-    if (p2p_active) {
+    if (teardown_pending || p2p_active) {
         ret = -EBUSY;
     } else if (!wifi_started) {
+        aic_state_save_initial();
         ret = aic_wifi_init(WIFI_MODE_STA, 0, NULL);
         if (ret == 0) {
             aic_wifi_event_register(wifi_event);
             wifi_started = true;
+        } else {
+            int td_ret = teardown_chip_locked();
+
+            if (td_ret < 0) {
+                ret = td_ret;
+            }
         }
     }
     k_mutex_unlock(&start_lock);
@@ -80,15 +126,13 @@ int aic8800_start(void)
 
 bool aic8800_running(void)
 {
-    return wifi_started;
+    return wifi_started && !teardown_pending;
 }
 
-extern void aic_mem_stats(size_t *used, size_t *peak);
-extern void aic_mem_release(void);
-extern void aic_state_reset(void);
-extern void aic_sdio_irq_off(void);
-extern void aic_bt_reset_assert(void);
-extern void platform_pwr_en_pin_set(bool en);
+bool aicz_teardown_pending(void)
+{
+    return teardown_pending;
+}
 
 void aic8800_memory(size_t *used, size_t *peak)
 {
@@ -97,8 +141,8 @@ void aic8800_memory(size_t *used, size_t *peak)
 
 static int stop_locked(void)
 {
-    size_t used, peak;
     int ret = 0;
+    int td_ret;
 
     /* leave the network first, so that the chip is quiet */
 #ifdef CONFIG_AIC8800_P2P_WFD
@@ -112,22 +156,10 @@ static int stop_locked(void)
     }
     k_msleep(200);
     aicz_zif_down();
-    aic_sdio_irq_off();
-    /* no task may be in the middle of a bus transfer: they are blocked waiting for the chip */
-    k_msleep(100);
-    rtos_al_shutdown();
-    platform_pwr_en_pin_set(false);
-#ifdef CONFIG_AIC8800_BT
-    aic_bt_reset_assert();
-#endif
-    aic_mem_stats(&used, &peak);
-    AIC_LOG_PRINTF("stopped, the driver had %u KiB allocated (at most %u KiB)\n",
-                   (unsigned int)(used / 1024), (unsigned int)(peak / 1024));
-    /* the static data of the driver as it was at the boot, then the memory back to the arena */
-    aic_state_reset();
-    wifi_started = false;
-    p2p_active = false;
-    aic_mem_release();
+    td_ret = teardown_chip_locked();
+    if (td_ret < 0) {
+        return td_ret;
+    }
     return ret < 0 ? ret : 0;
 }
 
@@ -136,7 +168,13 @@ int aic8800_stop(void)
     int ret;
 
     k_mutex_lock(&start_lock, K_FOREVER);
-    ret = wifi_started ? stop_locked() : -EALREADY;
+    if (teardown_pending) {
+        ret = teardown_chip_locked();
+    } else if (wifi_started) {
+        ret = stop_locked();
+    } else {
+        ret = -EALREADY;
+    }
     k_mutex_unlock(&start_lock);
     return ret;
 }
@@ -149,14 +187,17 @@ int aicz_p2p_start(const char *name, const char *passphrase, uint16_t rtsp_port)
     int ret;
 
     k_mutex_lock(&start_lock, K_FOREVER);
-    if (wifi_started) {
+    if (teardown_pending || wifi_started) {
         k_mutex_unlock(&start_lock);
         return -EBUSY;
     }
+    aic_state_save_initial();
     ret = aic_wifi_init(WIFI_MODE_P2P, 0, NULL);
-    if (ret < 0) {
+    if (ret != 0) {
+        int td_ret = teardown_chip_locked();
+
         k_mutex_unlock(&start_lock);
-        return -EIO;
+        return td_ret < 0 ? td_ret : -EIO;
     }
     wifi_started = p2p_active = true;
     group.aic_p2p_ssid.length = 8;
@@ -191,10 +232,13 @@ int aicz_p2p_start(const char *name, const char *passphrase, uint16_t rtsp_port)
     ret = fhost_wpa_execute_cmd(0, NULL, NULL, 1000, "WPS_PBC");
 out:
     if (ret) {
-        stop_locked();
+        int stop_ret = stop_locked();
+
+        k_mutex_unlock(&start_lock);
+        return stop_ret == -ETIMEDOUT ? -ETIMEDOUT : -EIO;
     }
     k_mutex_unlock(&start_lock);
-    return ret ? -EIO : 0;
+    return 0;
 }
 
 int aicz_p2p_accept(void)
@@ -202,6 +246,10 @@ int aicz_p2p_accept(void)
     int ret;
 
     k_mutex_lock(&start_lock, K_FOREVER);
+    if (teardown_pending) {
+        k_mutex_unlock(&start_lock);
+        return -EBUSY;
+    }
     ret = !p2p_active ? -ENETDOWN :
         fhost_wpa_execute_cmd(0, NULL, NULL, 1000, "WPS_PBC");
     k_mutex_unlock(&start_lock);
@@ -308,8 +356,11 @@ int aicz_wifi_connect(const uint8_t *ssid, size_t ssid_len, const uint8_t *psk, 
 
 int aicz_wifi_disconnect(void)
 {
-    struct vif_info_tag *vif = fhost_to_mac_vif(0);
+    struct vif_info_tag *vif;
 
+    if (teardown_pending)
+        return -EBUSY;
+    vif = fhost_to_mac_vif(0);
     if (!wifi_started || vif == NULL || vif->type != VIF_STA)
         return 0;
 
@@ -318,7 +369,7 @@ int aicz_wifi_disconnect(void)
 
 int aicz_wifi_sta_info(struct aicz_sta_info *info)
 {
-    struct vif_info_tag *vif = wifi_started ? fhost_to_mac_vif(0) : NULL;
+    struct vif_info_tag *vif = (wifi_started && !teardown_pending) ? fhost_to_mac_vif(0) : NULL;
 
     memset(info, 0, sizeof(*info));
     if (vif == NULL || vif->type != VIF_STA || !vif->active)

@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <zephyr/kernel.h>
+#include <zephyr/spinlock.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/sdhc.h>
 #include <zephyr/sd/sd.h>
@@ -74,6 +76,10 @@ typedef void (*SDIO_ISR_FUNC)(void);
 SDIO_ISR_FUNC g_sdio_isr_func = NULL;
 
 static int msgcfm_poll_en = 1;
+static atomic_t sdio_irq_stopped;
+static struct k_spinlock sdio_bus_lock;
+static bool sdio_bus_stopping;
+static int sdio_bus_inflight;
 static rtos_semaphore sdio_rx_sema = NULL;
 struct aic_sdio_dev sdio_dev = {NULL,};
 static rtos_task_handle sdio_task_hdl = NULL;
@@ -88,6 +94,29 @@ static struct sdio_buf_list_s sdio_rx_buf_list;
 #define sdio_claim_host(card)   do { (void)(card); } while (0)
 #define sdio_release_host(card) do { (void)(card); } while (0)
 
+static bool sdio_bus_enter(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&sdio_bus_lock);
+
+	if (sdio_bus_stopping) {
+		k_spin_unlock(&sdio_bus_lock, key);
+		return false;
+	}
+	sdio_bus_inflight++;
+	k_spin_unlock(&sdio_bus_lock, key);
+	return true;
+}
+
+static void sdio_bus_leave(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&sdio_bus_lock);
+
+	if (sdio_bus_inflight > 0) {
+		sdio_bus_inflight--;
+	}
+	k_spin_unlock(&sdio_bus_lock, key);
+}
+
 /*
  * Transfer to or from a FIFO (fixed address) of a function: whole blocks in
  * block mode, the rest in byte mode.
@@ -96,25 +125,29 @@ static int sdio_fifo_xfer(struct sdio_func *func, bool write, uint32_t addr, uin
 			  uint32_t count)
 {
 	uint32_t bs = func->block_size;
-	int ret;
+	int ret = 0;
 
+	if (!sdio_bus_enter()) {
+		return -ESHUTDOWN;
+	}
 	if (bs != 0U && count >= bs) {
 		uint32_t blocks = count / bs;
 
 		ret = write ? sdio_write_blocks_fifo(func, addr, buf, blocks)
 			    : sdio_read_blocks_fifo(func, addr, buf, blocks);
 		if (ret != 0) {
-			return ret;
+			goto out;
 		}
 		buf += blocks * bs;
 		count -= blocks * bs;
 	}
-	if (count == 0U) {
-		return 0;
+	if (count != 0U) {
+		ret = write ? sdio_write_fifo(func, addr, buf, count)
+			    : sdio_read_fifo(func, addr, buf, count);
 	}
-
-	return write ? sdio_write_fifo(func, addr, buf, count)
-		     : sdio_read_fifo(func, addr, buf, count);
+out:
+	sdio_bus_leave();
+	return ret;
 }
 
 static int sdio_readsb(struct sd_card *card, uint32_t func_num, void *dst, unsigned int addr,
@@ -148,7 +181,14 @@ void sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr, 
 		}
 		return;
 	}
+	if (!sdio_bus_enter()) {
+		if (err_ret) {
+			*err_ret = -ESHUTDOWN;
+		}
+		return;
+	}
 	ret = sdio_write_byte(&func->card->func0, addr, b);
+	sdio_bus_leave();
 	if (err_ret) {
 		*err_ret = ret;
 	}
@@ -156,7 +196,14 @@ void sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr, 
 
 static int aic_sdio_enable_func(struct sdio_func *func)
 {
-	return sdio_enable_func(func);
+	int ret;
+
+	if (!sdio_bus_enter()) {
+		return -ESHUTDOWN;
+	}
+	ret = sdio_enable_func(func);
+	sdio_bus_leave();
+	return ret;
 }
 
 /*
@@ -170,7 +217,11 @@ static int aic_sdio_set_func_block_size(struct sdio_func *func, unsigned int blk
 	int ret = 0;
 
 	for (int try = 0; try < 4; try++) {
+		if (!sdio_bus_enter()) {
+			return -ESHUTDOWN;
+		}
 		ret = sdio_set_block_size(func, blksize);
+		sdio_bus_leave();
 		if (ret == 0 && func->block_size == blksize) {
 			return 0;
 		}
@@ -203,9 +254,15 @@ struct sdio_func *sdio_find_func(u8 class, u16 vendor, u16 device)
 					     &func->card->func0.cis : &func->cis;
 
 		if (class != (u8)SDIO_ANY_ID) {
+			int ret;
+
+			if (!sdio_bus_enter()) {
+				return NULL;
+			}
 			/* standard interface code of the function basic register */
-			if (sdio_read_byte(&func->card->func0, SDIO_FBR_BASE(i), &fbr) != 0 ||
-			    (fbr & 0x0f) != class) {
+			ret = sdio_read_byte(&func->card->func0, SDIO_FBR_BASE(i), &fbr);
+			sdio_bus_leave();
+			if (ret != 0 || (fbr & 0x0f) != class) {
 				continue;
 			}
 		}
@@ -229,10 +286,11 @@ bool sdio_readb_cmd52(uint32_t addr, uint8_t *data)
     int err;
     uint8_t  val = 0;
 
-    if (sdio_function[FUNC_1] == NULL) {
+    if (sdio_function[FUNC_1] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     err = sdio_read_byte(sdio_function[FUNC_1], addr, &val);
+    sdio_bus_leave();
     if(err) {
         printf("sdio_readb_cmd52 fail %d!\n", err);
         return FALSE;
@@ -247,10 +305,11 @@ bool sdio_readb_cmd52_func2(uint32_t addr, uint8_t *data)
     int err;
     uint8_t  val = 0;
 
-    if (sdio_function[FUNC_2] == NULL) {
+    if (sdio_function[FUNC_2] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     err = sdio_read_byte(sdio_function[FUNC_2], addr, &val);
+    sdio_bus_leave();
     if(err) {
         printf("sdio_readb_cmd52_func2 fail %d!\n", err);
         return FALSE;
@@ -264,10 +323,11 @@ bool sdio_writeb_cmd52(uint32_t addr, uint8_t data)
 {
     int err;
 
-    if (sdio_function[FUNC_1] == NULL) {
+    if (sdio_function[FUNC_1] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     err = sdio_write_byte(sdio_function[FUNC_1], addr, data);
+    sdio_bus_leave();
     if(err) {
         AIC_LOG_PRINTF("sdio_writeb_cmd52 fail %d!\n", err);
         return FALSE;
@@ -280,10 +340,11 @@ bool sdio_writeb_cmd52_func2(uint32_t addr, uint8_t data)
 {
     int err;
 
-    if (sdio_function[FUNC_2] == NULL) {
+    if (sdio_function[FUNC_2] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     err = sdio_write_byte(sdio_function[FUNC_2], addr, data);
+    sdio_bus_leave();
     if(err) {
         AIC_LOG_PRINTF("sdio_writeb_cmd52_func2 fail %d!\n", err);
         return FALSE;
@@ -297,10 +358,11 @@ bool sdio_read_cmd53(uint32_t dataPort, uint8_t *dat, size_t size)
 {
     int ret;
 
-    if (sdio_function[FUNC_1] == NULL) {
+    if (sdio_function[FUNC_1] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     ret = sdio_read_addr(sdio_function[FUNC_1], dataPort, dat, size);
+    sdio_bus_leave();
     if (ret != 0) {
         AIC_LOG_PRINTF("sdio_read_cmd53 size = %u, fail %d!\n", (unsigned int)size, ret);
         return FALSE;
@@ -313,10 +375,11 @@ bool sdio_write_cmd53(uint32_t dataPort, uint8_t *dat, size_t size)
 {
     int ret;
 
-    if (sdio_function[FUNC_1] == NULL) {
+    if (sdio_function[FUNC_1] == NULL || !sdio_bus_enter()) {
         return FALSE;
     }
     ret = sdio_write_addr(sdio_function[FUNC_1], dataPort, dat, size);
+    sdio_bus_leave();
     if (ret != 0) {
         AIC_LOG_PRINTF("sdio_write_cmd53 size = %u, fail %d!!\n", (unsigned int)size, ret);
         return FALSE;
@@ -1821,6 +1884,10 @@ void sdio_rx_task(void *argv)
         #endif
         //AIC_LOG_PRINTF("aft sdio sema\n");
 
+        if (atomic_get(&sdio_irq_stopped)) {
+            continue;
+        }
+
         if (msgcfm_poll_en == 0) { // process sdio rx in task
     	    u8 intstatus = 0;
             u32 data_len;
@@ -1830,7 +1897,8 @@ void sdio_rx_task(void *argv)
             rtos_mutex_lock(sdiodev->bus_txrx, -1);
 		    if (rwnx_hw->chipid == PRODUCT_ID_AIC8801) {
             ret = sdio_readb_cmd52(sdiodev->sdio_reg.block_cnt_reg, &intstatus);
-        	    while ((ret == FALSE) || (intstatus & SDIO_OTHER_INTERRUPT)) {
+            while (!atomic_get(&sdio_irq_stopped) &&
+                   ((ret == FALSE) || (intstatus & SDIO_OTHER_INTERRUPT))) {
 				    AIC_LOG_PRINTF("ret=%d, intstatus=%x\n",ret, intstatus);
                     ret = sdio_readb_cmd52(sdiodev->sdio_reg.block_cnt_reg, &intstatus);
 				    retry_cnt++;
@@ -1843,7 +1911,8 @@ void sdio_rx_task(void *argv)
                     ret = sdio_readb_cmd52_func2(sdiodev->sdio_reg.block_cnt_reg, &intstatus);
     			else
                     ret = sdio_readb_cmd52(sdiodev->sdio_reg.block_cnt_reg, &intstatus);
-    			while ((ret == FALSE) || (intstatus & SDIO_OTHER_INTERRUPT)) {
+                while (!atomic_get(&sdio_irq_stopped) &&
+                       ((ret == FALSE) || (intstatus & SDIO_OTHER_INTERRUPT))) {
     				AIC_LOG_PRINTF("ret=%d, intstatus=%x\n",ret, intstatus);
     				if (func_flag_rx)
                         ret = sdio_readb_cmd52_func2(sdiodev->sdio_reg.block_cnt_reg, &intstatus);
@@ -1856,7 +1925,7 @@ void sdio_rx_task(void *argv)
     			}
     		} else if (rwnx_hw->chipid == PRODUCT_ID_AIC8800D80) {
                 ret = sdio_readb_cmd52(sdiodev->sdio_reg.misc_int_status_reg, &intstatus);
-                while (ret == FALSE) {
+                while (!atomic_get(&sdio_irq_stopped) && (ret == FALSE)) {
                     AIC_LOG_PRINTF("ret=%d, intstatus=%x\n",ret, intstatus);
                     ret = sdio_readb_cmd52(sdiodev->sdio_reg.misc_int_status_reg, &intstatus);
                     retry_cnt++;
@@ -1864,7 +1933,7 @@ void sdio_rx_task(void *argv)
                     	break;
                     }
                 }
-    			if (intstatus & SDIO_OTHER_INTERRUPT) {
+                if (!atomic_get(&sdio_irq_stopped) && (intstatus & SDIO_OTHER_INTERRUPT)) {
                 	u8 int_pending;
                     ret = sdio_readb_cmd52(sdiodev->sdio_reg.sleep_reg, &int_pending);
                 	if (ret == FALSE) {
@@ -1878,6 +1947,10 @@ void sdio_rx_task(void *argv)
     			}
     		}
             rtos_mutex_unlock(sdiodev->bus_txrx);
+
+            if (atomic_get(&sdio_irq_stopped)) {
+                continue;
+            }
 
             //AIC_LOG_PRINTF("[task] intstatus=%d, retry_cnt=%d\n", intstatus, retry_cnt);
             if ((intstatus > 0) && (retry_cnt < 8)) {
@@ -1960,7 +2033,9 @@ void sdio_rx_task(void *argv)
             } else if (!polling) {
                 AIC_LOG_PRINTF("Interrupt but no data, intstatus=%d, retry_cnt=%d\n", intstatus, retry_cnt);
             }
-            sdio_irq_rearm();
+            if (!atomic_get(&sdio_irq_stopped)) {
+                sdio_irq_rearm();
+            }
         }
         //aic_dbg("#*So\n");
    }
@@ -1974,25 +2049,86 @@ bool is_truly_isr(void)
 /* card interrupt of the host controller, called in interrupt context */
 static void aicwf_sdio_irq_hdl(const struct device *dev, int reason, const void *user_data)
 {
-    if (sdio_rx_sema != NULL) {
+    if (!atomic_get(&sdio_irq_stopped) && sdio_rx_sema != NULL) {
         rtos_semaphore_signal(sdio_rx_sema, true);
     }
+}
+
+/*
+ * Stop new SDIO/SDHC operations, wait for all in-flight transfers to exit
+ * Zephyr's SDHC mutex, and disable the card interrupt before tasks are aborted.
+ */
+bool aic_sdio_quiesce(int timeout_ms)
+{
+    int waited_ms = 0;
+    int inflight;
+    k_spinlock_key_t key;
+
+    atomic_set(&sdio_irq_stopped, 1);
+    key = k_spin_lock(&sdio_bus_lock);
+    sdio_bus_stopping = true;
+    inflight = sdio_bus_inflight;
+    k_spin_unlock(&sdio_bus_lock, key);
+
+    while (inflight > 0 && waited_ms < timeout_ms) {
+        k_msleep(5);
+        waited_ms += 5;
+        key = k_spin_lock(&sdio_bus_lock);
+        inflight = sdio_bus_inflight;
+        k_spin_unlock(&sdio_bus_lock, key);
+    }
+
+    if (inflight > 0) {
+        AIC_LOG_PRINTF("aic_sdio_quiesce timeout (%d ms): %d bus op(s) still in flight\n",
+                       timeout_ms, inflight);
+        return false;
+    }
+
+    if (sdhc_dev != NULL) {
+        sdhc_disable_interrupt(sdhc_dev, SDHC_INT_SDIO);
+    }
+    return true;
 }
 
 /* no more card interrupts: the driver is being stopped */
 void aic_sdio_irq_off(void)
 {
-    if (sdhc_dev != NULL) {
+    int inflight;
+    k_spinlock_key_t key;
+
+    atomic_set(&sdio_irq_stopped, 1);
+    key = k_spin_lock(&sdio_bus_lock);
+    sdio_bus_stopping = true;
+    inflight = sdio_bus_inflight;
+    k_spin_unlock(&sdio_bus_lock, key);
+
+    if (inflight == 0 && sdhc_dev != NULL) {
         sdhc_disable_interrupt(sdhc_dev, SDHC_INT_SDIO);
     }
+}
+
+/* last-resort reset for SDIO initialized state when .aic_data has no snapshot */
+void aic_sdio_state_reset(void)
+{
+    k_spinlock_key_t key = k_spin_lock(&sdio_bus_lock);
+
+    msgcfm_poll_en = 1;
+    atomic_set(&sdio_irq_stopped, 0);
+    sdio_bus_stopping = false;
+    sdio_bus_inflight = 0;
+    k_spin_unlock(&sdio_bus_lock, key);
 }
 
 /* the card interrupt is one-shot in the host controller: arm it again */
 static void sdio_irq_rearm(void)
 {
-    if (sdhc_dev != NULL) {
+    if (atomic_get(&sdio_irq_stopped) || !sdio_bus_enter()) {
+        return;
+    }
+    if (!atomic_get(&sdio_irq_stopped) && sdhc_dev != NULL) {
         sdhc_enable_interrupt(sdhc_dev, aicwf_sdio_irq_hdl, SDHC_INT_SDIO, NULL);
     }
+    sdio_bus_leave();
 }
 
 /* master and per function interrupt enable of the card (CCCR 0x04) */
@@ -2004,9 +2140,12 @@ static int sdio_card_irq_set(int func, bool enable)
     if (sdio_card == NULL) {
         return -ENODEV;
     }
+    if (!sdio_bus_enter()) {
+        return -ESHUTDOWN;
+    }
     ret = sdio_read_byte(&sdio_card->func0, SDIO_CCCR_INT_EN, &ien);
     if (ret != 0) {
-        return ret;
+        goto out;
     }
     if (enable) {
         ien |= BIT(0) | BIT(func);
@@ -2017,7 +2156,10 @@ static int sdio_card_irq_set(int func, bool enable)
         }
     }
 
-    return sdio_write_byte(&sdio_card->func0, SDIO_CCCR_INT_EN, ien);
+    ret = sdio_write_byte(&sdio_card->func0, SDIO_CCCR_INT_EN, ien);
+out:
+    sdio_bus_leave();
+    return ret;
 }
 
 static int sdio_interrupt_init(void)
@@ -2258,7 +2400,10 @@ bool sdio_host_init(struct rwnx_hw *rwnx_hw, void (*sdio_isr)(void))
 				if (f->card == NULL) {
 					continue;
 				}
-				sdio_read_byte(&f->card->func0, SDIO_FBR_BASE(k), &fbr);
+				if (sdio_bus_enter()) {
+					sdio_read_byte(&f->card->func0, SDIO_FBR_BASE(k), &fbr);
+					sdio_bus_leave();
+				}
 				AIC_LOG_PRINTF("sdio func %d: class %02x, own tuple %04x/%04x, card tuple %04x/%04x\n",
 					       k, fbr, f->cis.manf_id, f->cis.manf_code,
 					       f->card->func0.cis.manf_id, f->card->func0.cis.manf_code);
@@ -2548,9 +2693,7 @@ bool sdio_host_deinit(struct rwnx_hw *rwnx_hw)
 
     AIC_LOG_PRINTF("sdio_host_deinit\n");
 
-    if (sdhc_dev != NULL) {
-        sdhc_disable_interrupt(sdhc_dev, SDHC_INT_SDIO);
-    }
+    aic_sdio_irq_off();
     rtos_semaphore_delete(sdio_rx_sema);
     sdio_rx_sema = NULL;
 

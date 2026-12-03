@@ -19,6 +19,7 @@
 #include "fw_patch_8800d80_u02.h"
 #include "fw_patch_table_8800d80_u02.h"
 #include "fw_patch_8800d80_u02_ext0.h"
+#include "fw_patch_8800d80_u02_ext1.h"
 #include "lmacfw_rf_8800d80_u02.h"
 #include "fmacfw_8800d80_h_u02.h"
 #include "rtos_al.h"
@@ -84,6 +85,10 @@ void *aic_fw_ptr_get(enum aic_fw name)
         printf("FW_PATCH_8800D80_U02_EXT0\n");
         ptr = fw_patch_8800d80_u02_ext0;
         break;
+    case FW_PATCH_8800D80_U02_EXT1:
+        printf("FW_PATCH_8800D80_U02_EXT1\n");
+        ptr = fw_patch_8800d80_u02_ext1;
+        break;
 #endif
     default:
         printf("PTR is NULL\n");
@@ -125,6 +130,9 @@ uint32_t aic_fw_size_get(enum aic_fw name)
 		break;
     case FW_PATCH_8800D80_U02_EXT0:
         size = sizeof(fw_patch_8800d80_u02_ext0);
+        break;
+    case FW_PATCH_8800D80_U02_EXT1:
+        size = sizeof(fw_patch_8800d80_u02_ext1);
         break;
 #endif
     default:

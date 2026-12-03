@@ -14,31 +14,38 @@ zephyr_library_named(aic8800)
 
 set(OS zephyr)
 
-zephyr_library_sources(
+set(AIC_VENDOR_SRCS
   ${AIC_COMMON_SRCS}
   ${AIC_DRV_SRCS}
   ${AIC_DRV_PRIV_SRCS}
   ${AIC_WPA_SRCS}
-  host/net_al/${OS}/net_al.c
-  host/net_al/${OS}/net_al_wifi.c
-  src/aic_zephyr_if.c
-  src/aic_sockets.c
-  host/platform/${OS}/porting.c
   host/platform/${OS}/sdio_port.c
-  host/platform/${OS}/plat_config.c
-  host/rtos_al/${OS}/rtos_al.c
-  src/aic_libc.c
-  src/aic_mem.c
-  src/aic_state.c
-  src/aic_log.c
   wifi.c
   wifi_monitor.c
   userconfig.c
   powerlimit.c
 )
 if(CONFIG_AIC8800_P2P)
-  zephyr_library_sources(${AIC_P2P_SRCS})
+  list(APPEND AIC_VENDOR_SRCS ${AIC_P2P_SRCS})
 endif()
+if(CONFIG_AIC8800_WPA3)
+  list(APPEND AIC_VENDOR_SRCS ${AIC_WPA3_SRCS})
+endif()
+
+zephyr_library_sources(
+  ${AIC_VENDOR_SRCS}
+  host/net_al/${OS}/net_al.c
+  host/net_al/${OS}/net_al_wifi.c
+  src/aic_zephyr_if.c
+  src/aic_sockets.c
+  host/platform/${OS}/porting.c
+  host/platform/${OS}/plat_config.c
+  host/rtos_al/${OS}/rtos_al.c
+  src/aic_libc.c
+  src/aic_mem.c
+  src/aic_state.c
+  src/aic_log.c
+)
 if(CONFIG_AIC8800_P2P_WFD)
   zephyr_library_sources(src/aic_p2p.c)
 endif()
@@ -48,7 +55,6 @@ if(CONFIG_AIC8800_BT)
   zephyr_library_compile_definitions(CONFIG_BT_SUPPORT)
 endif()
 if(CONFIG_AIC8800_WPA3)
-  zephyr_library_sources(${AIC_WPA3_SRCS})
   zephyr_library_link_libraries(mbedTLS)
 endif()
 
@@ -99,9 +105,12 @@ if(CONFIG_AIC8800_WIFI_MODE_RFTEST)
   zephyr_library_compile_definitions(CONFIG_WIFI_MODE_RFTEST)
 endif()
 
-zephyr_library_compile_options(-w -fno-strict-aliasing -include ctype.h
-  -Wno-error=incompatible-pointer-types -Wno-error=int-conversion
-  -Wno-error=implicit-function-declaration)
+zephyr_library_compile_options(-fno-strict-aliasing)
+
+# The vendor driver and supplicant are kept unmodified: confine legacy warning
+# suppression to them so compiler checks remain active on the Zephyr glue layer.
+set_source_files_properties(${AIC_VENDOR_SRCS} PROPERTIES COMPILE_OPTIONS
+  "-w;-include;ctype.h;-Wno-error=incompatible-pointer-types;-Wno-error=int-conversion;-Wno-error=implicit-function-declaration")
 
 zephyr_link_libraries(-Wl,--wrap=free)
 

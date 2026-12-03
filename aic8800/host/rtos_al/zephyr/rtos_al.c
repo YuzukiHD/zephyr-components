@@ -431,10 +431,13 @@ uint32_t rtos_timer_create(const char *const name, rtos_timer *timer, const uint
 		return -1;
 	}
 	if (!timer_q_started) {
+		static const struct k_work_queue_config cfg = {
+			.name = "aic_timer",
+		};
+
 		k_work_queue_init(&timer_q);
 		k_work_queue_start(&timer_q, timer_stack, K_THREAD_STACK_SIZEOF(timer_stack),
-				   prio_map(60), NULL);
-		k_thread_name_set(&timer_q.thread, "aic_timer");
+				   prio_map(60), &cfg);
 		timer_q_started = true;
 	}
 	t = calloc(1, sizeof(*t));

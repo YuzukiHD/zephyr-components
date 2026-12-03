@@ -450,15 +450,19 @@ static const struct net_wifi_mgmt_offload aicz_api = {
 
 static int aicz_init(const struct device *dev)
 {
+	static const struct k_work_queue_config cfg = {
+		.name = "aic_connect",
+	};
 	struct aicz_data *d = &aicz;
+
+	ARG_UNUSED(dev);
 
 	k_mutex_init(&d->lock);
 	k_sem_init(&d->joined, 0, 1);
 	k_work_init(&d->connect_work, connect_work_fn);
 	k_work_queue_init(&d->connect_q);
 	k_work_queue_start(&d->connect_q, connect_stack, K_THREAD_STACK_SIZEOF(connect_stack),
-			   CONNECT_PRIORITY, NULL);
-	k_thread_name_set(&d->connect_q.thread, "aic_connect");
+			   CONNECT_PRIORITY, &cfg);
 
 	return 0;
 }

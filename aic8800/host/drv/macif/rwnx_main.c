@@ -3012,8 +3012,17 @@ int rwnx_fdrv_init(struct rwnx_hw *rwnx_hw)
         system_config_8800d80(rwnx_hw);
 extern int aicbt_init(struct rwnx_hw *rwnx_hw);
 #ifdef CONFIG_BT_SUPPORT
-    AIC_LOG_PRINTF("aicbt_init enter\n");
-    aicbt_init(rwnx_hw);
+    if (rwnx_hw->chipid == PRODUCT_ID_AIC8800D80) {
+        AIC_LOG_PRINTF("aicbt_init enter\n");
+        ret = aicbt_init(rwnx_hw);
+        if (ret) {
+            AIC_LOG_PRINTF("aicbt_init fail: %d\n", ret);
+            goto err_platon;
+        }
+    } else {
+        AIC_LOG_PRINTF("aicbt_init skipped for unsupported chipid: %x\n",
+                       (unsigned int)rwnx_hw->chipid);
+    }
 #endif
 
     // platform on(load fw)

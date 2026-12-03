@@ -30,7 +30,7 @@ int rwnx_plat_bin_fw_upload_android(struct rwnx_hw *rwnx_hw, uint32_t fw_addr,
 
 	/* load aic firmware */
 	size = rwnx_load_firmware(&dst, name);
-	if (size <= 0) {
+	if (size <= 0 || dst == NULL) {
 		printk("wrong size of firmware file\n");
 		dst = NULL;
 		return -1;
@@ -210,20 +210,30 @@ int aicbt_ext_patch_data_load(struct rwnx_hw *rwnx_hw, struct aicbt_patch_info_t
 			printk("[0x40506004]: 0x04338000\n");
 			ret = rwnx_send_dbg_mem_write_req(rwnx_hw, 0x40506004, 0x04338000);
         }
-        for (index = 0; index < patch_info->ext_patch_nb; index++){
+        for (index = 0; index < patch_info->ext_patch_nb; index++) {
+            enum aic_fw fw_id;
+
             id = *(patch_info->ext_patch_param + (index * 2));
-            addr = *(patch_info->ext_patch_param + (index * 2) + 1); 
-            //memset(ext_patch_file_name, 0, sizeof(ext_patch_file_name));
-            //sprintf(ext_patch_file_name,"%s%d.bin",
-                //aicbsp_firmware_list[aicbsp_info.cpmode].bt_ext_patch,
-                //id);
+            addr = *(patch_info->ext_patch_param + (index * 2) + 1);
             printk("%s ext_patch_id:%x ext_patch_addr:%x \r\n",
                 __func__, id, addr);
-            
-            if (rwnx_plat_bin_fw_upload_android(rwnx_hw, addr, FW_PATCH_8800D80_U02_EXT)) {
+
+            if (id == 0) {
+                fw_id = FW_PATCH_8800D80_U02_EXT0;
+            } else if (id == 1) {
+                fw_id = FW_PATCH_8800D80_U02_EXT1;
+            } else {
+                printk("%s unsupported ext_patch_id:%x\r\n", __func__, id);
                 ret = -1;
                 break;
             }
+
+            if (rwnx_plat_bin_fw_upload_android(rwnx_hw, addr, fw_id)) {
+                printk("%s ext_patch_id:%x upload fail\r\n", __func__, id);
+                ret = -1;
+                break;
+            }
+            printk("%s ext_patch_id:%x upload ok\r\n", __func__, id);
         }
     }
     return ret;
@@ -317,6 +327,10 @@ int aicbt_patch_table_load(struct rwnx_hw *rwnx_hw, struct aicbt_patch_table *he
     for (p = head; p != NULL; p = p->next) {
     	data = p->data;
     	if (AICBT_PT_BTMODE == p->type) {
+            if (p->len < 9 || data == NULL) {
+                printk("%s invalid AICBT_PT_BTMODE len:%u\r\n", __func__, (unsigned int)p->len);
+                return -1;
+            }
     		*(data + 1)  = aicbsp_info.hwinfo < 0;
     		*(data + 3)  = aicbsp_info.hwinfo;
     		*(data + 5)  = (rwnx_hw->chipid == PRODUCT_ID_AIC8800DC?aicbsp_info.cpmode:0);//0;//aicbsp_info.cpmode;
@@ -412,6 +426,13 @@ int aicbt_init(struct rwnx_hw *rwnx_hw)
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
     int ret = 0;
+
+    if (rwnx_hw == NULL || rwnx_hw->chipid != PRODUCT_ID_AIC8800D80) {
+        printk("aicbt_init unsupported chipid: %x\n",
+               rwnx_hw ? (unsigned int)rwnx_hw->chipid : 0xffu);
+        return -1;
+    }
+
     struct aicbt_patch_table *head = aicbt_patch_table_alloc(FW_PATCH_TABLE_8800D80_U02);
 	if (head == NULL){
         printk("aicbt_patch_table_alloc fail\n");

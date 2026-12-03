@@ -294,12 +294,25 @@ static void scan_one(const struct aicz_scan_ap *ap, void *arg)
 	d->scan_cb(d->iface, 0, &res);
 }
 
-static int aicz_scan(const struct device *dev, struct wifi_scan_params *params, scan_result_cb_t cb)
+static int aicz_scan(const struct device *dev, struct net_if *iface,
+		     struct wifi_scan_params *params, scan_result_cb_t cb)
 {
 	struct aicz_data *d = &aicz;
 	int ret;
 
+	ARG_UNUSED(dev);
+	ARG_UNUSED(iface);
+	ARG_UNUSED(params);
+
+	if (cb == NULL) {
+		return -EINVAL;
+	}
 	if (k_mutex_lock(&d->lock, K_NO_WAIT) != 0) {
+		return -EBUSY;
+	}
+	/* Reject nested scan calls on the same thread (k_mutex is reentrant). */
+	if (d->scan_cb != NULL) {
+		k_mutex_unlock(&d->lock);
 		return -EBUSY;
 	}
 	d->scan_cb = cb;
@@ -308,6 +321,7 @@ static int aicz_scan(const struct device *dev, struct wifi_scan_params *params, 
 		/* the end of the list */
 		cb(d->iface, 0, NULL);
 	}
+	d->scan_cb = NULL;
 	k_mutex_unlock(&d->lock);
 
 	return ret == 0 ? 0 : -EIO;
@@ -331,18 +345,23 @@ static void connect_work_fn(struct k_work *work)
 							       WIFI_STATUS_CONN_FAIL);
 }
 
-static int aicz_connect(const struct device *dev, struct wifi_connect_req_params *params)
+static int aicz_connect(const struct device *dev, struct net_if *iface,
+			struct wifi_connect_req_params *params)
 {
 	struct aicz_data *d = &aicz;
 
-	if (params->ssid_length == 0 || params->ssid_length > 32) {
+	ARG_UNUSED(dev);
+	ARG_UNUSED(iface);
+
+	if (params == NULL || params->ssid == NULL ||
+	    params->ssid_length == 0 || params->ssid_length > 32) {
 		return -EINVAL;
 	}
 	switch (params->security) {
 	case WIFI_SECURITY_TYPE_NONE:
 		break;
 	case WIFI_SECURITY_TYPE_PSK:
-		if (params->psk_length < 8 || params->psk_length > 64) {
+		if (params->psk == NULL || params->psk_length < 8 || params->psk_length > 64) {
 			return -EINVAL;
 		}
 		break;
@@ -356,7 +375,9 @@ static int aicz_connect(const struct device *dev, struct wifi_connect_req_params
 	memcpy(d->ssid, params->ssid, params->ssid_length);
 	d->ssid_len = params->ssid_length;
 	d->psk_len = params->security == WIFI_SECURITY_TYPE_NONE ? 0 : params->psk_length;
-	memcpy(d->psk, params->psk, d->psk_len);
+	if (d->psk_len > 0) {
+		memcpy(d->psk, params->psk, d->psk_len);
+	}
 	d->channel = params->channel == WIFI_CHANNEL_ANY ? 0 : params->channel;
 	d->connecting = true;
 	k_work_submit_to_queue(&d->connect_q, &d->connect_work);
@@ -364,10 +385,13 @@ static int aicz_connect(const struct device *dev, struct wifi_connect_req_params
 	return 0;
 }
 
-static int aicz_disconnect(const struct device *dev)
+static int aicz_disconnect(const struct device *dev, struct net_if *iface)
 {
 	struct aicz_data *d = &aicz;
 	int ret = aicz_wifi_disconnect();
+
+	ARG_UNUSED(dev);
+	ARG_UNUSED(iface);
 
 	if (d->connected) {
 		d->connected = false;
@@ -378,9 +402,17 @@ static int aicz_disconnect(const struct device *dev)
 	return ret == 0 ? 0 : -EIO;
 }
 
-static int aicz_iface_status(const struct device *dev, struct wifi_iface_status *status)
+static int aicz_iface_status(const struct device *dev, struct net_if *iface,
+			     struct wifi_iface_status *status)
 {
 	struct aicz_sta_info info;
+
+	ARG_UNUSED(dev);
+	ARG_UNUSED(iface);
+
+	if (status == NULL) {
+		return -EINVAL;
+	}
 
 	memset(status, 0, sizeof(*status));
 	aicz_wifi_sta_info(&info);

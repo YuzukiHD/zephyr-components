@@ -12,6 +12,7 @@
 
 static K_MUTEX_DEFINE(p2p_lock);
 static bool active;
+static bool stop_pending;
 
 int aic8800_p2p_start(const char *name, uint16_t rtsp_port)
 {
@@ -25,9 +26,12 @@ int aic8800_p2p_start(const char *name, uint16_t rtsp_port)
 	}
 	k_mutex_lock(&p2p_lock, K_FOREVER);
 	if (!aic8800_running()) {
+		if (active && aicz_teardown_pending()) {
+			stop_pending = true;
+		}
 		active = false;
 	}
-	if (active || aic8800_running()) {
+	if (active || aic8800_running() || aicz_teardown_pending()) {
 		k_mutex_unlock(&p2p_lock);
 		return -EBUSY;
 	}
@@ -51,6 +55,9 @@ int aic8800_p2p_start(const char *name, uint16_t rtsp_port)
 	ret = aicz_p2p_start(name, passphrase, rtsp_port);
 	memset(passphrase, 0, sizeof(passphrase));
 	if (ret) {
+		if (ret == -ETIMEDOUT) {
+			stop_pending = true;
+		}
 		k_mutex_unlock(&p2p_lock);
 		return ret;
 	}
@@ -73,7 +80,12 @@ int aic8800_p2p_start(const char *name, uint16_t rtsp_port)
 	return 0;
 fail:
 	if (aic8800_running()) {
-		aic8800_stop();
+		int stop_ret = aic8800_stop();
+
+		if (stop_ret == -ETIMEDOUT) {
+			stop_pending = true;
+			ret = stop_ret;
+		}
 	}
 	k_mutex_unlock(&p2p_lock);
 	return ret;
@@ -119,12 +131,24 @@ int aic8800_p2p_stop(void)
 
 	k_mutex_lock(&p2p_lock, K_FOREVER);
 	if (!active) {
+		if (stop_pending && aicz_teardown_pending()) {
+			ret = aic8800_stop();
+			if (ret != -ETIMEDOUT) {
+				stop_pending = false;
+			}
+		} else {
+			stop_pending = false;
+			ret = -EALREADY;
+		}
 		k_mutex_unlock(&p2p_lock);
-		return -EALREADY;
+		return ret;
 	}
 	net_dhcpv4_server_stop(aicz_zif());
 	active = false;
 	ret = aic8800_stop();
+	if (ret == -ETIMEDOUT) {
+		stop_pending = true;
+	}
 	k_mutex_unlock(&p2p_lock);
 	return ret;
 }

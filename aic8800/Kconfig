@@ -117,6 +117,7 @@ config ZVFS_OPEN_MAX
 
 config AIC8800_BT
 	bool "Bluetooth"
+	depends on AIC8800D80
 	depends on BT
 	depends on BT_H4
 	help

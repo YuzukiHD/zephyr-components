@@ -1040,6 +1040,12 @@ int rwnx_rxdataind_aicwf(struct fhost_rx_buf_tag *buf)
         WRN_REORD("rxdata invalid vif_idx=%x\n", vif_idx);
         return -2;
     }
+#ifdef __ZEPHYR__
+    if (info->vect.frmlen < MAC_SHORT_MAC_HDR_LEN) {
+        WRN_REORD("rxdata short mac hdr: frmlen=%u\n", info->vect.frmlen);
+        return -3;
+    }
+#endif
     if (IS_QOS_DATA(machdr_ptr->fctl)) {
         mac_hdr_len += MAC_HDR_QOS_CTRL_LEN;
     }
@@ -1057,6 +1063,12 @@ int rwnx_rxdataind_aicwf(struct fhost_rx_buf_tag *buf)
         default:
             break;
     }
+#ifdef __ZEPHYR__
+    if (info->vect.frmlen < (uint32_t)mac_hdr_len + sizeof(struct llc_snap)) {
+        WRN_REORD("rxdata short snap: frmlen=%u hdr=%u\n", info->vect.frmlen, mac_hdr_len);
+        return -4;
+    }
+#endif
     snap_hdr = (struct llc_snap *)(frame + mac_hdr_len);
     eth_type = snap_hdr->proto_id;
     if (machdr_ptr->fctl & MAC_FCTRL_TODS) {// Get DA

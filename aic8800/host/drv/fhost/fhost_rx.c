@@ -1256,6 +1256,45 @@ int fhost_rx_data_resend(net_if_t *net_if, struct fhost_rx_buf_tag *buf,
                          struct mac_addr *da, struct mac_addr *sa, uint8_t machdr_len)
 {
     #ifdef CONFIG_TX_NOCOPY
+    #ifdef __ZEPHYR__
+    struct pbuf *p;
+    uint8_t *frame = (uint8_t *)buf->payload;
+    struct mac_eth_hdr *eth_hdr;
+    uint16_t payl_offset;
+    uint16_t eth_len;
+    net_buf_tx_t *sent_pkt;
+
+    if ((uint32_t)machdr_len + sizeof(struct llc_snap) < sizeof(struct mac_eth_hdr)) {
+        return -1;
+    }
+    payl_offset = (uint16_t)(machdr_len + sizeof(struct llc_snap) - sizeof(struct mac_eth_hdr));
+    if (buf->info.vect.frmlen < (uint32_t)payl_offset + sizeof(*eth_hdr)) {
+        return -1;
+    }
+    eth_len = (uint16_t)(buf->info.vect.frmlen - payl_offset);
+
+    p = pbuf_alloc(PBUF_RAW, eth_len, PBUF_POOL);
+    if (p == NULL) {
+        aic_dbg("net buf alloc fail\r\n");
+        return -1;
+    }
+    memcpy(p->payload, frame + payl_offset, eth_len);
+    eth_hdr = (struct mac_eth_hdr *)(p->payload);
+    MAC_ADDR_CPY(&eth_hdr->da, da);
+    MAC_ADDR_CPY(&eth_hdr->sa, sa);
+
+    sent_pkt = get_net_tx_buf_pkt_hdr();
+    if (!sent_pkt) {
+        aic_dbg("%s get buf fail\n", __func__);
+        pbuf_free(p);
+        return -1;
+    }
+    sent_pkt->data_ptr = (uint8_t *)p;
+    sent_pkt->data_len = p->tot_len;
+    sent_pkt->net_id   = 0;
+    sent_pkt->pkt_type = 0;
+    fhost_tx_start(net_if, sent_pkt, NULL, NULL);
+    #else
     struct pbuf* p;
     uint8_t *frame = (uint8_t *)buf->payload;
     uint32_t statinfo = buf->info.vect.statinfo;
@@ -1288,6 +1327,7 @@ int fhost_rx_data_resend(net_if_t *net_if, struct fhost_rx_buf_tag *buf,
     //eth_hdr->type = eth_type; // already exist
     //AIC_LOG_PRINTF("%s pkt %x %x, t:%x\n", __func__, net_buf, net_buf->data_ptr, net_buf->pkt_type);
     fhost_tx_start(net_if, sent_pkt, NULL, NULL);
+    #endif
     #else
     uint8_t *frame = (uint8_t *)buf->payload;
     uint32_t statinfo = buf->info.vect.statinfo;

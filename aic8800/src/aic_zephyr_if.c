@@ -12,7 +12,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/dhcpv4.h>
-#ifdef CONFIG_AIC8800_P2P_WFD
+#ifdef CONFIG_NET_DHCPV4_SERVER
 #include <zephyr/net/dhcpv4_server.h>
 #endif
 #include <zephyr/net/ethernet.h>
@@ -710,7 +710,7 @@ void aicz_zif_down(void)
 	if (d->iface == NULL) {
 		return;
 	}
-#ifdef CONFIG_AIC8800_P2P_WFD
+#ifdef CONFIG_NET_DHCPV4_SERVER
 	net_dhcpv4_server_stop(d->iface);
 #endif
 	if (d->connected) {

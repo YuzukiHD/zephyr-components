@@ -17,7 +17,9 @@
 #endif
 #include <zephyr/net/ethernet.h>
 #include <zephyr/net/net_pkt.h>
+#include <zephyr/net/socket.h>
 #include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/sys/fdtable.h>
 #include <zephyr/sys/printk.h>
 
 #include "aic_pbuf.h"
@@ -48,8 +50,507 @@ struct aicz_data {
 
 static struct aicz_data aicz;
 static K_THREAD_STACK_DEFINE(connect_stack, CONNECT_STACK_SIZE);
+static K_SEM_DEFINE(l2_filter_sem, 1, 1);
+static K_SEM_DEFINE(drv_ev_sem, 1, 1);
+static struct k_spinlock l2_io_lock;
+static bool l2_io_stopping;
+static int l2_io_inflight;
 
 /* ---- seam to the driver ---- */
+
+void aicz_l2_lock(void)
+{
+	k_sem_take(&l2_filter_sem, K_FOREVER);
+}
+
+void aicz_l2_unlock(void)
+{
+	k_sem_give(&l2_filter_sem);
+}
+
+void aicz_drv_ev_lock(void)
+{
+	k_sem_take(&drv_ev_sem, K_FOREVER);
+}
+
+void aicz_drv_ev_unlock(void)
+{
+	k_sem_give(&drv_ev_sem);
+}
+
+bool aicz_l2_io_enter(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_io_lock);
+
+	if (l2_io_stopping) {
+		k_spin_unlock(&l2_io_lock, key);
+		return false;
+	}
+	l2_io_inflight++;
+	k_spin_unlock(&l2_io_lock, key);
+	return true;
+}
+
+void aicz_l2_io_exit(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_io_lock);
+
+	if (l2_io_inflight > 0) {
+		l2_io_inflight--;
+	}
+	k_spin_unlock(&l2_io_lock, key);
+}
+
+bool aicz_l2_quiesce(int timeout_ms)
+{
+	int waited_ms = 0;
+	int inflight;
+	k_spinlock_key_t key;
+
+	key = k_spin_lock(&l2_io_lock);
+	l2_io_stopping = true;
+	inflight = l2_io_inflight;
+	k_spin_unlock(&l2_io_lock, key);
+
+	while (inflight > 0 && waited_ms < timeout_ms) {
+		k_msleep(5);
+		waited_ms += 5;
+		key = k_spin_lock(&l2_io_lock);
+		inflight = l2_io_inflight;
+		k_spin_unlock(&l2_io_lock, key);
+	}
+
+	return (inflight == 0);
+}
+
+struct aicz_l2_wake {
+	struct k_poll_signal read_sig;
+	struct k_spinlock lock;
+	int fd;
+	bool in_use;
+	bool pending;
+	uint8_t mux_slots;
+};
+
+static struct aicz_l2_wake l2_wakes[AICZ_WAKE_MAX_SLOTS];
+static struct k_spinlock l2_wake_alloc_lock;
+static struct k_poll_signal l2_wake_any_sig = K_POLL_SIGNAL_INITIALIZER(l2_wake_any_sig);
+
+/* After I/O quiesces, the published descriptors are stable. Never take
+ * an fdtable mutex while holding the allocation spinlock.
+ */
+static size_t aicz_wake_snapshot(int *fds)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_wake_alloc_lock);
+	size_t n = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(l2_wakes); i++) {
+		if (l2_wakes[i].in_use && l2_wakes[i].fd >= 0) {
+			fds[n++] = l2_wakes[i].fd;
+		}
+	}
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+	return n;
+}
+
+int aicz_wake_quiesce_locks(int timeout_ms, void **locks_out, size_t *locked_count)
+{
+	int fds[AICZ_WAKE_MAX_SLOTS];
+	size_t count = aicz_wake_snapshot(fds);
+	int64_t deadline = k_uptime_get() + timeout_ms;
+
+	*locked_count = 0;
+	for (size_t i = 0; i < count; i++) {
+		const struct fd_op_vtable *vtable;
+		struct k_mutex *lock;
+		int64_t rem = deadline - k_uptime_get();
+
+		if (!zvfs_get_fd_obj_and_vtable(fds[i], &vtable, &lock) ||
+		    k_mutex_lock(lock, K_MSEC(MAX(rem, 0))) != 0) {
+			aicz_l2_fd_locks_release(locks_out, i);
+			return -ETIMEDOUT;
+		}
+		locks_out[i] = lock;
+	}
+	*locked_count = count;
+	return 0;
+}
+
+void aicz_wake_close_all(void)
+{
+	int fds[AICZ_WAKE_MAX_SLOTS];
+	size_t count = aicz_wake_snapshot(fds);
+
+	for (size_t i = 0; i < count; i++) {
+		zsock_close(fds[i]);
+	}
+	k_spinlock_key_t key = k_spin_lock(&l2_wake_alloc_lock);
+
+	k_poll_signal_init(&l2_wake_any_sig);
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+}
+
+void aicz_l2_fd_locks_release(void **locks, size_t count)
+{
+	if (locks == NULL) {
+		return;
+	}
+	while (count > 0U) {
+		count--;
+		if (locks[count] != NULL) {
+			k_mutex_unlock((struct k_mutex *)locks[count]);
+			locks[count] = NULL;
+		}
+	}
+}
+
+void aicz_l2_reset(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_io_lock);
+
+	l2_io_stopping = false;
+	l2_io_inflight = 0;
+	k_spin_unlock(&l2_io_lock, key);
+	k_sem_reset(&l2_filter_sem);
+	k_sem_give(&l2_filter_sem);
+	k_sem_reset(&drv_ev_sem);
+	k_sem_give(&drv_ev_sem);
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	k_poll_signal_init(&l2_wake_any_sig);
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+}
+
+/* Only eloop reads these descriptors. The allocation lock serializes
+ * membership changes, publishing pending data and arming the shared signal.
+ */
+bool aicz_wake_select_prepare(int nfds, const uint32_t *rd_bits, const uint32_t *wr_bits,
+			      const uint32_t *ex_bits, int max_fds, int *rep_fd_out,
+			      uint8_t *slots_mask_out, int fds_out[AICZ_WAKE_MAX_SLOTS],
+			      size_t *cnt_out)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_wake_alloc_lock);
+	struct aicz_l2_wake *rep = NULL;
+	uint8_t mask = 0;
+	size_t n = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(l2_wakes); i++) {
+		struct aicz_l2_wake *w = &l2_wakes[i];
+		int fd = w->fd;
+
+		if (!w->in_use || fd < 0 || fd >= nfds || fd >= max_fds ||
+		    !(rd_bits[fd / 32] & BIT(fd % 32))) {
+			continue;
+		}
+		if ((wr_bits && (wr_bits[fd / 32] & BIT(fd % 32))) ||
+		    (ex_bits && (ex_bits[fd / 32] & BIT(fd % 32)))) {
+			k_spin_unlock(&l2_wake_alloc_lock, key);
+			return false;
+		}
+		if (!rep) {
+			rep = w;
+		}
+		mask |= BIT(i);
+		fds_out[n++] = fd;
+	}
+	if (n < 2 || rep->mux_slots) {
+		k_spin_unlock(&l2_wake_alloc_lock, key);
+		return false;
+	}
+	rep->mux_slots = mask;
+	*rep_fd_out = rep->fd;
+	*slots_mask_out = mask;
+	*cnt_out = n;
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+	return true;
+}
+
+void aicz_wake_select_finish(int rep_fd, uint8_t slots_mask,
+			     const int fds_in[AICZ_WAKE_MAX_SLOTS], size_t cnt_in,
+			     int ready_fds_out[AICZ_WAKE_MAX_SLOTS], size_t *ready_cnt_out)
+{
+	k_spinlock_key_t key = k_spin_lock(&l2_wake_alloc_lock);
+	size_t n = 0;
+
+	*ready_cnt_out = 0;
+	for (size_t i = 0; i < ARRAY_SIZE(l2_wakes) && n < cnt_in; i++) {
+		struct aicz_l2_wake *w = &l2_wakes[i];
+
+		if (!(slots_mask & BIT(i))) {
+			continue;
+		}
+		k_spinlock_key_t wkey = k_spin_lock(&w->lock);
+
+		if (w->fd == rep_fd) {
+			w->mux_slots = 0;
+		}
+		if (w->in_use && w->fd == fds_in[n] && w->pending) {
+			ready_fds_out[(*ready_cnt_out)++] = w->fd;
+		}
+		k_spin_unlock(&w->lock, wkey);
+		n++;
+	}
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+}
+
+static ssize_t aicz_l2_wake_read(void *obj, void *buf, size_t max_len)
+{
+	struct aicz_l2_wake *w = (struct aicz_l2_wake *)obj;
+	k_spinlock_key_t key;
+
+	if (w == NULL || (max_len > 0U && buf == NULL)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	key = k_spin_lock(&w->lock);
+	if (!w->in_use) {
+		k_spin_unlock(&w->lock, key);
+		errno = EBADF;
+		return -1;
+	}
+	if (max_len == 0U) {
+		k_spin_unlock(&w->lock, key);
+		return 0;
+	}
+	if (!w->pending) {
+		k_spin_unlock(&w->lock, key);
+		errno = EAGAIN;
+		return -1;
+	}
+	w->pending = false;
+	k_poll_signal_reset(&w->read_sig);
+	k_spin_unlock(&w->lock, key);
+
+	*((uint8_t *)buf) = 1U;
+	return 1;
+}
+
+static ssize_t aicz_l2_wake_write(void *obj, const void *buf, size_t len)
+{
+	struct aicz_l2_wake *w = (struct aicz_l2_wake *)obj;
+	k_spinlock_key_t key;
+
+	if (w == NULL || (len > 0U && buf == NULL)) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	k_spinlock_key_t wkey = k_spin_lock(&w->lock);
+
+	if (!w->in_use) {
+		k_spin_unlock(&w->lock, wkey);
+		k_spin_unlock(&l2_wake_alloc_lock, key);
+		errno = EBADF;
+		return -1;
+	}
+	if (len > 0U) {
+		w->pending = true;
+		(void)k_poll_signal_raise(&w->read_sig, 0);
+		(void)k_poll_signal_raise(&l2_wake_any_sig, 0);
+	}
+	k_spin_unlock(&w->lock, wkey);
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+
+	return (ssize_t)len;
+}
+
+static ssize_t aicz_l2_wake_sendto(void *obj, const void *buf, size_t len, int flags,
+				   const struct net_sockaddr *dest_addr, net_socklen_t addrlen)
+{
+	ARG_UNUSED(flags);
+	ARG_UNUSED(dest_addr);
+	ARG_UNUSED(addrlen);
+
+	return aicz_l2_wake_write(obj, buf, len);
+}
+
+static ssize_t aicz_l2_wake_recvfrom(void *obj, void *buf, size_t max_len, int flags,
+				     struct net_sockaddr *src_addr, net_socklen_t *addrlen)
+{
+	ARG_UNUSED(flags);
+	ARG_UNUSED(src_addr);
+
+	if (addrlen != NULL) {
+		*addrlen = 0;
+	}
+
+	return aicz_l2_wake_read(obj, buf, max_len);
+}
+
+static int aicz_l2_wake_close2(void *obj, int fd)
+{
+	struct aicz_l2_wake *w = (struct aicz_l2_wake *)obj;
+	k_spinlock_key_t key;
+
+	ARG_UNUSED(fd);
+	if (w == NULL) {
+		errno = EBADF;
+		return -1;
+	}
+
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	{
+		k_spinlock_key_t wkey = k_spin_lock(&w->lock);
+
+		w->in_use = false;
+		w->pending = false;
+		w->fd = -1;
+		w->mux_slots = 0;
+		/* Re-initialize the signal dlist without raising so forced shutdown
+		 * after rtos_al_shutdown() aborts eloop mid-k_poll() never touches
+		 * any aborted stack k_poll_event and leaves the slot clean for reuse. */
+		k_poll_signal_init(&w->read_sig);
+		k_spin_unlock(&w->lock, wkey);
+	}
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+
+	return 0;
+}
+
+static int aicz_l2_wake_ioctl(void *obj, unsigned int request, va_list args)
+{
+	struct aicz_l2_wake *w = obj;
+	struct zsock_pollfd *pfd;
+	struct k_poll_event **pev;
+	k_spinlock_key_t key, wkey;
+	bool active, pending;
+	uint8_t mask;
+	int ret = 0;
+
+	if (request != ZFD_IOCTL_POLL_PREPARE && request != ZFD_IOCTL_POLL_UPDATE) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	pfd = va_arg(args, struct zsock_pollfd *);
+	pev = va_arg(args, struct k_poll_event **);
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	wkey = k_spin_lock(&w->lock);
+	active = w->in_use;
+	pending = w->pending;
+	mask = w->mux_slots;
+	k_spin_unlock(&w->lock, wkey);
+
+	if (!active && request == ZFD_IOCTL_POLL_PREPARE) {
+		ret = -EBADF;
+		goto out;
+	}
+	if (!(pfd->events & ZSOCK_POLLIN)) {
+		goto out;
+	}
+	if (request == ZFD_IOCTL_POLL_PREPARE) {
+		struct k_poll_event *pev_end = va_arg(args, struct k_poll_event *);
+
+		if (*pev == pev_end) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
+	for (size_t i = 0; mask && i < ARRAY_SIZE(l2_wakes); i++) {
+		struct aicz_l2_wake *other = &l2_wakes[i];
+
+		if (other == w || !(mask & BIT(i))) {
+			continue;
+		}
+		wkey = k_spin_lock(&other->lock);
+		active &= other->in_use;
+		pending |= other->pending;
+		k_spin_unlock(&other->lock, wkey);
+	}
+
+	if (request == ZFD_IOCTL_POLL_PREPARE) {
+		if (!active) {
+			ret = -EBADF;
+			goto out;
+		}
+		if (mask && !pending) {
+			k_poll_signal_reset(&l2_wake_any_sig);
+		}
+		(*pev)->obj = mask ? &l2_wake_any_sig : &w->read_sig;
+		(*pev)->type = K_POLL_TYPE_SIGNAL;
+		(*pev)->mode = K_POLL_MODE_NOTIFY_ONLY;
+		(*pev)->state = K_POLL_STATE_NOT_READY;
+		ret = mask && pending ? -EALREADY : 0;
+	} else if (!active) {
+		pfd->revents |= ZSOCK_POLLNVAL;
+	} else if (pending) {
+		pfd->revents |= ZSOCK_POLLIN;
+	} else if (mask && (*pev)->state != K_POLL_STATE_NOT_READY) {
+		/* A descriptor outside this select set raised the shared signal. */
+		k_poll_signal_reset(&l2_wake_any_sig);
+		(*pev)->state = K_POLL_STATE_NOT_READY;
+		ret = -EAGAIN;
+	}
+	(*pev)++;
+out:
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+	return ret;
+}
+
+static const struct socket_op_vtable aicz_l2_wake_vtable = {
+	.fd_vtable = {
+		.read = aicz_l2_wake_read,
+		.write = aicz_l2_wake_write,
+		.close2 = aicz_l2_wake_close2,
+		.ioctl = aicz_l2_wake_ioctl,
+	},
+	.sendto = aicz_l2_wake_sendto,
+	.recvfrom = aicz_l2_wake_recvfrom,
+};
+
+int aicz_l2_wake_fd_open(void)
+{
+	struct aicz_l2_wake *w = NULL;
+	k_spinlock_key_t key;
+	int fd;
+
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	for (size_t i = 0; i < AICZ_WAKE_MAX_SLOTS; i++) {
+		if (!l2_wakes[i].in_use) {
+			k_spinlock_key_t wkey = k_spin_lock(&l2_wakes[i].lock);
+
+			l2_wakes[i].in_use = true;
+			l2_wakes[i].pending = false;
+			l2_wakes[i].fd = -1;
+			l2_wakes[i].mux_slots = 0;
+			k_poll_signal_init(&l2_wakes[i].read_sig);
+			k_spin_unlock(&l2_wakes[i].lock, wkey);
+			w = &l2_wakes[i];
+			break;
+		}
+	}
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+
+	if (w == NULL) {
+		errno = ENOMEM;
+		return -1;
+	}
+
+	fd = zvfs_reserve_fd();
+	if (fd < 0) {
+		key = k_spin_lock(&l2_wake_alloc_lock);
+		{
+			k_spinlock_key_t wkey = k_spin_lock(&w->lock);
+
+			w->in_use = false;
+			w->pending = false;
+			w->fd = -1;
+			k_spin_unlock(&w->lock, wkey);
+		}
+		k_spin_unlock(&l2_wake_alloc_lock, key);
+		return -1;
+	}
+
+	key = k_spin_lock(&l2_wake_alloc_lock);
+	k_spinlock_key_t wkey = k_spin_lock(&w->lock);
+
+	w->fd = fd;
+	k_spin_unlock(&w->lock, wkey);
+	k_spin_unlock(&l2_wake_alloc_lock, key);
+	zvfs_finalize_typed_fd(fd, w, &aicz_l2_wake_vtable.fd_vtable, ZVFS_MODE_IFSOCK);
+	return fd;
+}
 
 void *aicz_zif(void)
 {

@@ -155,12 +155,14 @@ static int fhost_wpa_started(void *param, struct fhost_wpa_tag *wpa_conf)
         AIC_LOG_PRINTF("Failed to connect to WPA ctrl interface (sock=%d)\n",
                     wpa_conf->ctrl_sock);
 
+#ifndef __ZEPHYR__
         // Delete task (this will leak memory)
         rtos_task_delete(wpa_conf->task);
 
         // And process a fake EXIT event to clean everything
         fhost_wpa_event_process(FHOST_WPA_EXIT, (void *)-2, 0,
                                 wpa_conf->config.fhost_vif_idx);
+#endif
         return -1;
     }
 
@@ -215,7 +217,11 @@ static void fhost_wpa_wait_event(int fhost_vif_idx, enum fhost_wpa_event event,
             AIC_LOG_PRINTF("target->sem %x\r\n", target->sem);
             rtos_semaphore_signal(target->sem, 0);
         }
+#ifdef __ZEPHYR__
+        if (event == FHOST_WPA_EXIT && fhost_wpa_exit_sema != NULL) {
+#else
         if (event == FHOST_WPA_EXIT) {
+#endif
             AIC_LOG_PRINTF("fhost_wpa_exit_sema %x\r\n", fhost_wpa_exit_sema);
             rtos_semaphore_signal(fhost_wpa_exit_sema, 0);
         }
@@ -394,6 +400,10 @@ static void fhost_wpa_rx_cb(struct fhost_frame_info *info, void *arg)
         return;
 
     event = rtos_malloc(sizeof(struct wpa_rwnx_driver_msg));
+#ifdef __ZEPHYR__
+    if (event == NULL)
+        return;
+#endif
 
     fhost_vif = &fhost_env.vif[wpa_conf->config.fhost_vif_idx];
 
@@ -405,7 +415,14 @@ static void fhost_wpa_rx_cb(struct fhost_frame_info *info, void *arg)
     event->msg.rx_mgmt_event.length = info->length;
     event->msg.rx_mgmt_event.payload = rtos_malloc(event->msg.rx_mgmt_event.length);
     if (event->msg.rx_mgmt_event.payload == NULL)
+#ifdef __ZEPHYR__
+    {
+        rtos_free(event);
         return;
+    }
+#else
+        return;
+#endif
 
     memcpy(event->msg.rx_mgmt_event.payload, info->payload, event->msg.rx_mgmt_event.length);
 
@@ -646,6 +663,12 @@ void *wpa_supplicant_main(void *env)
 		}
 		if (port || !config->ctrl_itf) {
 			fhost_wpa_send_event(FHOST_WPA_STARTED, (void *)port, 0, config->fhost_vif_idx);
+#ifdef __ZEPHYR__
+			/* A failed control socket still needs normal supplicant teardown. */
+			if (config->ctrl_itf &&
+			    fhost_wpa_get_conf(config->fhost_vif_idx)->ctrl_sock < 0)
+				exitcode = -2;
+#endif
 		} else {
 			exitcode = -1;
 		}
@@ -746,11 +769,25 @@ int fhost_wpa_end(int fhost_vif_idx)
     if (rtos_semaphore_create(&fhost_wpa_end_sema, "fhost_wpa_end_sema", 1, 0))
         return -1;
 
+#ifdef __ZEPHYR__
+    if (rtos_semaphore_create(&fhost_wpa_exit_sema, "fhost_wpa_exit_sema", 1, 0) ||
+        fhost_wpa_wait_event_register(fhost_vif_idx, FHOST_WPA_EXIT, &target))
+    {
+        rtos_semaphore_delete(fhost_wpa_end_sema);
+        fhost_wpa_end_sema = NULL;
+        if (fhost_wpa_exit_sema != NULL) {
+            rtos_semaphore_delete(fhost_wpa_exit_sema);
+            fhost_wpa_exit_sema = NULL;
+        }
+        return -1;
+    }
+#else
     if (rtos_semaphore_create(&fhost_wpa_exit_sema, "fhost_wpa_exit_sema", 1, 0))
         return -1;
 
     if (fhost_wpa_wait_event_register(fhost_vif_idx, FHOST_WPA_EXIT, &target))
         return -1;
+#endif
 
 
 
@@ -767,6 +804,9 @@ int fhost_wpa_end(int fhost_vif_idx)
     rtos_semaphore_signal(fhost_wpa_end_sema, 0);
     rtos_semaphore_wait(fhost_wpa_exit_sema, -1);
     rtos_semaphore_delete(fhost_wpa_exit_sema);
+#ifdef __ZEPHYR__
+    fhost_wpa_exit_sema = NULL;
+#endif
     rtos_semaphore_delete(target.sem);
     target.sem = NULL;
 
@@ -1332,13 +1372,21 @@ int fhost_wpa_disassociate_sta(int fhost_vif_idx, struct mac_addr *macaddr)
     struct wpa_rwnx_driver_msg *event;
 
     event = rtos_malloc(sizeof(struct wpa_rwnx_driver_msg));
+#ifdef __ZEPHYR__
+    if (event == NULL)
+        return -1;
+#endif
     event->id = CFGRWNX_DISASSOC_EVENT;
     memcpy(event->msg.disassoc_event.addr, macaddr->array, 6);
 
     if (wpa_rwnx_driver_send(&event)) {
         aic_dbg("%s fail\r\n", __func__);
         rtos_free(event);
+#ifdef __ZEPHYR__
+        return -1;
+#else
         event = NULL;
+#endif
     }
 
     return 0;

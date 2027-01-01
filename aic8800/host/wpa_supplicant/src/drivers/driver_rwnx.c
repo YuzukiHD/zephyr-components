@@ -21,6 +21,9 @@
 #include "wifi.h"
 #include "rwnx_ieee80211.h"
 #include "fhost_config.h"
+#ifdef __ZEPHYR__
+#include "aic_zif.h"
+#endif
 
 #ifdef CONFIG_AP
 #define NB_TX_FRAME NX_REMOTE_STA_MAX
@@ -64,10 +67,12 @@ struct wpa_rwnx_driver_data {
 	int next_auth_alg;
 	// cntrl link parameters
 	struct fhost_cntrl_link *link;
+#ifndef __ZEPHYR__
 	// pending TX frames
 	struct wpa_rwnx_tx_frame tx_frame[NB_TX_FRAME];
 	// TX frame semaphore
 	rtos_semaphore tx_frame_sem;
+#endif
 	// unicast key type
 	u32 pairwise_ciphers;
     //
@@ -257,10 +262,165 @@ static int hostapd_to_rwnx_auth_alg(int auth_alg)
 	}
 }
 
+#ifdef __ZEPHYR__
+/* Confirmations can outlive the driver instance. Keep callback arguments in
+ * static storage until the firmware returns them, even after a timeout.
+ */
+struct wpa_rwnx_tx_slot {
+	struct wpa_rwnx_tx_frame frame;
+	uint32_t gen;
+	bool in_flight;
+	bool queued;
+};
+
+#define WPA_RWNX_DRIVER_QUEUE_SIZE 60
+extern struct wpa_rwnx_driver_data *g_drv;
+static struct wpa_rwnx_tx_slot drv_tx_slots[NB_TX_FRAME];
+static struct wpa_rwnx_driver_msg *drv_ev_ring[WPA_RWNX_DRIVER_QUEUE_SIZE];
+static uint16_t drv_ev_head, drv_ev_tail, drv_ev_count;
+static uint32_t drv_ev_gen;
+static int drv_ev_sock;
+static bool drv_ev_fd_open, drv_ev_active, drv_ev_exiting, drv_ev_wake_pending;
+
+static void wpa_rwnx_driver_next_gen(void)
+{
+	if (++drv_ev_gen == 0)
+		drv_ev_gen++;
+}
+
+static struct wpa_rwnx_tx_slot *wpa_rwnx_driver_tx_slot(const void *arg)
+{
+	uintptr_t off = (uintptr_t)arg - (uintptr_t)drv_tx_slots;
+
+	if (off >= sizeof(drv_tx_slots) || off % sizeof(drv_tx_slots[0]))
+		return NULL;
+	return &drv_tx_slots[off / sizeof(drv_tx_slots[0])];
+}
+
+/* Transfer the buffer to the caller under the event lock. */
+static u8 *wpa_rwnx_driver_tx_detach(struct wpa_rwnx_tx_slot *slot)
+{
+	u8 *buf = slot->frame.data;
+
+	slot->frame.data = NULL;
+	slot->frame.drv = NULL;
+	slot->in_flight = false;
+	slot->queued = false;
+	return buf;
+}
+
+static void wpa_rwnx_driver_tx_slot_abort(struct wpa_rwnx_tx_frame *frame)
+{
+	struct wpa_rwnx_tx_slot *slot = wpa_rwnx_driver_tx_slot(frame);
+	u8 *buf;
+
+	if (!slot)
+		return;
+	aicz_drv_ev_lock();
+	buf = wpa_rwnx_driver_tx_detach(slot);
+	aicz_drv_ev_unlock();
+	os_free(buf);
+}
+
+/* Caller holds the event lock and has entered the wake I/O gate. */
+static bool wpa_rwnx_driver_ev_wake(void)
+{
+	u8 wake = 1;
+
+	return send(drv_ev_sock, &wake, 1, MSG_DONTWAIT) == 1;
+}
+
+static int wpa_rwnx_driver_ev_enqueue(struct wpa_rwnx_driver_msg *event)
+{
+	if (!drv_ev_active || !drv_ev_fd_open ||
+	    drv_ev_count >= WPA_RWNX_DRIVER_QUEUE_SIZE)
+		return -1;
+	if (!drv_ev_wake_pending && !wpa_rwnx_driver_ev_wake())
+		return -1;
+	drv_ev_wake_pending = true;
+	drv_ev_ring[drv_ev_tail] = event;
+	drv_ev_tail = (drv_ev_tail + 1U) % WPA_RWNX_DRIVER_QUEUE_SIZE;
+	drv_ev_count++;
+	return 0;
+}
+
+static void wpa_rwnx_driver_tx_complete_slot(struct wpa_rwnx_tx_slot *slot,
+					     bool acknowledged)
+{
+	struct wpa_rwnx_driver_msg *event;
+	bool still_valid;
+	u8 *buf = NULL;
+
+	if (!slot)
+		return;
+	event = rtos_malloc(sizeof(*event));
+	if (event) {
+		event->id = CFGRWNX_TX_STATUS_EVENT;
+		event->msg.tx_status_event.data = (const u8 *)&slot->frame;
+		event->msg.tx_status_event.data_len = 0;
+		event->msg.tx_status_event.acknowledged = acknowledged;
+	}
+
+	aicz_drv_ev_lock();
+	if (!slot->in_flight)
+		goto out;
+	slot->in_flight = false;
+	/* Check the generation before reading an old instance pointer. */
+	still_valid = drv_ev_active && !drv_ev_exiting && drv_ev_fd_open &&
+		      g_drv && slot->gen == drv_ev_gen && slot->frame.drv == g_drv;
+	if (still_valid && event && aicz_l2_io_enter()) {
+		if (!wpa_rwnx_driver_ev_enqueue(event)) {
+			slot->queued = true;
+			event = NULL;
+		}
+		aicz_l2_io_exit();
+	}
+	if (!slot->queued)
+		buf = wpa_rwnx_driver_tx_detach(slot);
+out:
+	aicz_drv_ev_unlock();
+	if (buf)
+		os_free(buf);
+	if (event)
+		rtos_free(event);
+}
+
+#endif
 static struct wpa_rwnx_tx_frame *
 wpa_rwnx_driver_init_tx_frame(struct wpa_rwnx_driver_data *drv, const u8 *data,
 			      size_t data_len, const u8 *dst_addr)
 {
+#ifdef __ZEPHYR__
+	u8 *buf = os_malloc(data_len);
+
+	if (!buf)
+		return NULL;
+	os_memcpy(buf, data, data_len);
+
+	aicz_drv_ev_lock();
+	if (drv_ev_active && !drv_ev_exiting && g_drv == drv) {
+		for (int i = 0; i < NB_TX_FRAME; i++) {
+			struct wpa_rwnx_tx_slot *slot = &drv_tx_slots[i];
+
+			if (slot->in_flight || slot->queued || slot->frame.data)
+				continue;
+			slot->frame.eapol = dst_addr != NULL;
+			if (dst_addr)
+				os_memcpy(slot->frame.dst_addr, dst_addr, ETH_ALEN);
+			slot->frame.data_len = data_len;
+			slot->frame.drv = drv;
+			slot->frame.data = buf;
+			slot->gen = drv_ev_gen;
+			slot->in_flight = true;
+			slot->queued = false;
+			aicz_drv_ev_unlock();
+			return &slot->frame;
+		}
+	}
+	aicz_drv_ev_unlock();
+	os_free(buf);
+	return NULL;
+#else
 	struct wpa_rwnx_tx_frame *tx_frame = NULL;
 	int i;
 
@@ -297,10 +457,29 @@ wpa_rwnx_driver_init_tx_frame(struct wpa_rwnx_driver_data *drv, const u8 *data,
 	tx_frame->drv = drv;
 
 	return tx_frame;
+#endif
 }
 
 static int wpa_rwnx_driver_wait_tx_frame(struct wpa_rwnx_driver_data *drv)
 {
+#ifdef __ZEPHYR__
+	for (int waited = 0; ; waited += 5) {
+		int pending = 0;
+
+		aicz_drv_ev_lock();
+		for (int i = 0; i < NB_TX_FRAME; i++) {
+			struct wpa_rwnx_tx_slot *slot = &drv_tx_slots[i];
+
+			if (slot->in_flight && slot->gen == drv_ev_gen &&
+			    slot->frame.drv == drv)
+				pending++;
+		}
+		aicz_drv_ev_unlock();
+		if (!pending || waited >= TX_FRAME_TO_MS)
+			return pending;
+		rtos_msleep(5);
+	}
+#else
 	int i, res = 0;
 
 	// Wait each pending TX_FRAME up to TX_FRAME_TO_MS
@@ -310,6 +489,7 @@ static int wpa_rwnx_driver_wait_tx_frame(struct wpa_rwnx_driver_data *drv)
 	}
 
 	return res;
+#endif
 }
 
 /******************************************************************************
@@ -717,7 +897,22 @@ static void wpa_rwnx_driver_process_tx_status_event(struct wpa_rwnx_driver_data 
 	//if (fhost_cntrl_cfgrwnx_event_get(drv->link, &event, sizeof(event)) < 0)
 	//	return;
 
+#ifdef __ZEPHYR__
+	struct wpa_rwnx_tx_slot *slot = wpa_rwnx_driver_tx_slot(event->data);
+	struct wpa_rwnx_tx_frame frame;
+
+	if (!slot)
+		return;
+	aicz_drv_ev_lock();
+	frame = slot->frame;
+	data_buf = wpa_rwnx_driver_tx_detach(slot);
+	aicz_drv_ev_unlock();
+	if (!data_buf)
+		return;
+	tx_frame = &frame;
+#else
 	tx_frame = (struct wpa_rwnx_tx_frame *)event->data;
+#endif
 
 	if (tx_frame->eapol)
 	{
@@ -739,14 +934,20 @@ static void wpa_rwnx_driver_process_tx_status_event(struct wpa_rwnx_driver_data 
 	}
 
 	// Release before calling wpa_supplicant_event which may lead to get a new tx_frame
+#ifndef __ZEPHYR__
 	data_buf = tx_frame->data;
 	tx_frame->data = NULL;
+#endif
 	wpa_supplicant_event(drv->ctx, wpa_event, &data);
 	os_free(data_buf);
 }
 #endif
 void wpa_rwnx_driver_tx_status(uint32_t frame_id, bool acknowledged, void *arg)
 {
+#ifdef __ZEPHYR__
+	(void)frame_id;
+	wpa_rwnx_driver_tx_complete_slot(wpa_rwnx_driver_tx_slot(arg), acknowledged);
+#else
 	struct wpa_rwnx_tx_frame *tx_frame = arg;
 	struct wpa_rwnx_driver_data *drv = tx_frame->drv;
 
@@ -789,6 +990,7 @@ void wpa_rwnx_driver_tx_status(uint32_t frame_id, bool acknowledged, void *arg)
 		tx_frame->data = NULL;
 	}
     #endif
+#endif
 }
 
 static void wpa_rwnx_driver_tx_cfm_callback(uint32_t frame_id, bool acknowledged, void *arg)
@@ -803,6 +1005,9 @@ static void wpa_rwnx_driver_tx_cfm_callback(uint32_t frame_id, bool acknowledged
         tx_cfm->acknowledged = acknowledged;
         tx_cfm->arg = arg;
         if (fhost_cntrl_txcfm_cb_msg_send(tx_cfm)) {
+#ifdef __ZEPHYR__
+            os_free(tx_cfm);
+#endif
             break;
         }
         return;
@@ -1031,6 +1236,7 @@ static void wpa_rwnx_driver_flush_pending_eapol(struct wpa_rwnx_driver_data *drv
 int drv_link_send_sock = -1;
 struct wpa_rwnx_driver_data *g_drv;
 
+#ifndef __ZEPHYR__
 /// task handle
 static rtos_task_handle wpa_rwnx_driver_task_handle = NULL;
 /// Master message queue
@@ -1078,6 +1284,254 @@ int wpa_rwnx_driver_send(void *msg)
 
     return err;
 }
+#else
+int wpa_rwnx_driver_send(void *msg)
+{
+	struct wpa_rwnx_driver_msg *event;
+	int ret;
+
+	if (!msg || !(event = *(struct wpa_rwnx_driver_msg **)msg))
+		return -1;
+	aicz_drv_ev_lock();
+	if (!aicz_l2_io_enter()) {
+		aicz_drv_ev_unlock();
+		return -1;
+	}
+	/* eloop is itself a producer and cannot wait for queue space. */
+	ret = wpa_rwnx_driver_ev_enqueue(event);
+	aicz_l2_io_exit();
+	aicz_drv_ev_unlock();
+	return ret;
+}
+
+static struct wpa_rwnx_driver_msg *wpa_rwnx_driver_ev_pop(void)
+{
+	struct wpa_rwnx_driver_msg *event = drv_ev_ring[drv_ev_head];
+
+	drv_ev_ring[drv_ev_head] = NULL;
+	drv_ev_head = (drv_ev_head + 1U) % WPA_RWNX_DRIVER_QUEUE_SIZE;
+	drv_ev_count--;
+	return event;
+}
+
+/* Detach queued buffers while holding the event lock, then free them
+ * without blocking other producers on the allocator.
+ */
+struct wpa_rwnx_ev_batch {
+	struct wpa_rwnx_driver_msg *events[WPA_RWNX_DRIVER_QUEUE_SIZE];
+	u8 *tx_data[WPA_RWNX_DRIVER_QUEUE_SIZE];
+	size_t count;
+};
+
+static void wpa_rwnx_driver_ev_collect(struct wpa_rwnx_ev_batch *batch)
+{
+	while (drv_ev_count) {
+		struct wpa_rwnx_driver_msg *event = wpa_rwnx_driver_ev_pop();
+		size_t i = batch->count++;
+
+		batch->events[i] = event;
+		if (event->id == CFGRWNX_TX_STATUS_EVENT) {
+			struct wpa_rwnx_tx_slot *slot =
+				wpa_rwnx_driver_tx_slot(event->msg.tx_status_event.data);
+
+			if (slot)
+				batch->tx_data[i] = wpa_rwnx_driver_tx_detach(slot);
+		}
+	}
+	drv_ev_head = drv_ev_tail = drv_ev_count = 0;
+}
+
+static void wpa_rwnx_driver_ev_free(struct wpa_rwnx_ev_batch *batch)
+{
+	for (size_t i = 0; i < batch->count; i++) {
+		struct wpa_rwnx_driver_msg *event = batch->events[i];
+
+		if (event->id == CFGRWNX_TX_STATUS_EVENT)
+			os_free(batch->tx_data[i]);
+		else if (event->id == CFGRWNX_RX_MGMT_EVENT)
+			rtos_free(event->msg.rx_mgmt_event.payload);
+		else if (event->id == CFGRWNX_RX_EAPOL_EVENT)
+			rtos_free(event->msg.rx_eapol_event.payload);
+		rtos_free(event);
+	}
+}
+
+static void wpa_rwnx_driver_ev_flush_if_unarmed(void)
+{
+	struct wpa_rwnx_ev_batch batch = {0};
+
+	aicz_drv_ev_lock();
+	if (aicz_l2_io_enter()) {
+		/* A producer may already have supplied a new wakeup. */
+		if (drv_ev_active && !drv_ev_wake_pending)
+			wpa_rwnx_driver_ev_collect(&batch);
+		aicz_l2_io_exit();
+	}
+	aicz_drv_ev_unlock();
+	wpa_rwnx_driver_ev_free(&batch);
+}
+
+static void wpa_rwnx_driver_ev_mark_dead(int sock)
+{
+	struct wpa_rwnx_ev_batch batch = {0};
+
+	aicz_drv_ev_lock();
+	if (aicz_l2_io_enter()) {
+		if (drv_ev_fd_open && drv_ev_sock == sock) {
+			drv_ev_active = false;
+			drv_ev_exiting = true;
+			drv_ev_wake_pending = false;
+			wpa_rwnx_driver_ev_collect(&batch);
+		}
+		aicz_l2_io_exit();
+	}
+	aicz_drv_ev_unlock();
+	wpa_rwnx_driver_ev_free(&batch);
+}
+
+static void wpa_rwnx_driver_ev_drain_timeout(void *eloop_data, void *user_data);
+
+static void wpa_rwnx_driver_ev_dispatch_one(struct wpa_rwnx_driver_data *drv)
+{
+	struct wpa_rwnx_driver_msg *event = NULL;
+	bool has_more = false, wake_armed = false;
+
+	eloop_cancel_timeout(wpa_rwnx_driver_ev_drain_timeout, drv, NULL);
+	aicz_drv_ev_lock();
+	if (!aicz_l2_io_enter()) {
+		aicz_drv_ev_unlock();
+		return;
+	}
+	if (drv_ev_active && drv_ev_fd_open && g_drv == drv) {
+		if (drv_ev_count)
+			event = wpa_rwnx_driver_ev_pop();
+		has_more = drv_ev_count != 0;
+		wake_armed = has_more && wpa_rwnx_driver_ev_wake();
+		drv_ev_wake_pending = wake_armed;
+	}
+	aicz_l2_io_exit();
+	aicz_drv_ev_unlock();
+
+	/* Dispatch at most one event per turn. Callbacks can submit more TX. */
+	if (has_more && !wake_armed &&
+	    eloop_register_timeout(0, 0, wpa_rwnx_driver_ev_drain_timeout, drv, NULL) < 0)
+		wpa_rwnx_driver_ev_flush_if_unarmed();
+	if (!event)
+		return;
+	switch (event->id) {
+	case CFGRWNX_RX_MGMT_EVENT:
+		wpa_rwnx_driver_process_rx_mgmt_event(drv, &event->msg.rx_mgmt_event);
+		break;
+	case CFGRWNX_TX_STATUS_EVENT:
+		wpa_rwnx_driver_process_tx_status_event(drv, &event->msg.tx_status_event);
+		break;
+	case CFGRWNX_DISASSOC_EVENT:
+		wpa_rwnx_driver_process_disassoc_event(drv, &event->msg.disassoc_event);
+		break;
+	case CFGRWNX_RX_EAPOL_EVENT:
+		wpa_rwnx_driver_process_rx_eapol_event(drv, &event->msg.rx_eapol_event);
+		break;
+	default:
+		aic_dbg("WPA driver: unsupported message received %d\n", event->id);
+		break;
+	}
+	rtos_free(event);
+}
+
+static void wpa_rwnx_driver_ev_drain_timeout(void *eloop_data, void *user_data)
+{
+	(void)user_data;
+	wpa_rwnx_driver_ev_dispatch_one(eloop_data);
+}
+
+static void wpa_rwnx_driver_ev_receive(int sock, void *eloop_ctx, void *sock_ctx)
+{
+	struct wpa_rwnx_driver_data *drv = eloop_ctx;
+	u8 drain[8];
+	int n, saved_errno;
+
+	(void)sock_ctx;
+	if (!aicz_l2_io_enter()) {
+		eloop_unregister_read_sock(sock);
+		eloop_cancel_timeout(wpa_rwnx_driver_ev_drain_timeout, drv, NULL);
+		return;
+	}
+	for (int i = 0; i < 8; i++) {
+		n = recv(sock, drain, sizeof(drain), MSG_DONTWAIT);
+		if (n <= 0)
+			break;
+	}
+	saved_errno = errno;
+	aicz_l2_io_exit();
+	if (!n || (n < 0 && saved_errno != EAGAIN && saved_errno != EWOULDBLOCK &&
+		   saved_errno != EINTR)) {
+		eloop_unregister_read_sock(sock);
+		eloop_cancel_timeout(wpa_rwnx_driver_ev_drain_timeout, drv, NULL);
+		wpa_rwnx_driver_ev_mark_dead(sock);
+		return;
+	}
+	wpa_rwnx_driver_ev_dispatch_one(drv);
+}
+
+static void wpa_rwnx_driver_ev_deinit(struct wpa_rwnx_driver_data *drv)
+{
+	struct wpa_rwnx_ev_batch batch = {0};
+
+	eloop_cancel_timeout(wpa_rwnx_driver_ev_drain_timeout, drv, NULL);
+	eloop_unregister_read_sock(drv_ev_sock);
+	aicz_drv_ev_lock();
+	wpa_rwnx_driver_next_gen();
+	drv_ev_active = false;
+	drv_ev_exiting = true;
+	drv_ev_wake_pending = false;
+	g_drv = NULL;
+	wpa_rwnx_driver_ev_collect(&batch);
+	if (drv_ev_fd_open) {
+		int close_fd = drv_ev_sock;
+
+		drv_ev_fd_open = false;
+		drv_ev_sock = -1;
+		if (aicz_l2_io_enter()) {
+			close(close_fd);
+			aicz_l2_io_exit();
+		}
+	}
+	aicz_drv_ev_unlock();
+	wpa_rwnx_driver_ev_free(&batch);
+}
+
+static int wpa_rwnx_driver_ev_init(struct wpa_rwnx_driver_data *drv)
+{
+	int sock;
+
+	aicz_drv_ev_lock();
+	if (!aicz_l2_io_enter()) {
+		aicz_drv_ev_unlock();
+		return -1;
+	}
+	if (drv_ev_fd_open || drv_ev_active || (sock = aicz_l2_wake_fd_open()) < 0) {
+		aicz_l2_io_exit();
+		aicz_drv_ev_unlock();
+		return -1;
+	}
+	wpa_rwnx_driver_next_gen();
+	drv_ev_fd_open = true;
+	drv_ev_active = true;
+	drv_ev_exiting = false;
+	drv_ev_sock = sock;
+	drv_ev_wake_pending = false;
+	drv_ev_head = drv_ev_tail = drv_ev_count = 0;
+	g_drv = drv;
+	aicz_l2_io_exit();
+	aicz_drv_ev_unlock();
+
+	if (eloop_register_read_sock(sock, wpa_rwnx_driver_ev_receive, drv, NULL)) {
+		wpa_rwnx_driver_ev_deinit(drv);
+		return -1;
+	}
+	return 0;
+}
+#endif
 /******************************************************************************
  * Drivers interface implemenation
  *****************************************************************************/
@@ -1112,9 +1566,11 @@ static void *wpa_rwnx_driver_init(void *ctx, const char *ifname)
 	if (drv->link == NULL)
 		goto err;
 
+#ifndef __ZEPHYR__
 	// Semaphore for TX frame
 	if (rtos_semaphore_create(&drv->tx_frame_sem, "drv->tx_frame_sem", NB_TX_FRAME, NB_TX_FRAME))
 		goto err;
+#endif
 
 	// Configure default RX filters (whatever initial interface type)
 	fhost_wpa_set_mgmt_rx_filter(fhost_vif_idx, STA_MGMT_RX_FILTER);
@@ -1123,6 +1579,12 @@ static void *wpa_rwnx_driver_init(void *ctx, const char *ifname)
         goto err;
     }
 	drv_link_send_sock = drv->link->sock_send;
+#ifdef __ZEPHYR__
+	if (wpa_rwnx_driver_ev_init(drv)) {
+		eloop_unregister_read_sock(drv->link->sock_recv);
+		goto err;
+	}
+#else
     #if 1
     extern uint32_t wpa_rwnx_driver_stack_size;
     extern uint32_t wpa_rwnx_driver_priority;
@@ -1139,9 +1601,13 @@ static void *wpa_rwnx_driver_init(void *ctx, const char *ifname)
     }
     g_drv = drv;
     #endif
+#endif
 	return drv;
 
 err:
+#ifdef __ZEPHYR__
+	drv_link_send_sock = -1;
+#endif
     AIC_LOG_PRINTF("ERR: %s , Line %d\r\n", __func__, __LINE__);
 	if (drv) {
 		if (drv->link)
@@ -1157,10 +1623,20 @@ static void wpa_rwnx_driver_deinit(void *priv)
 	struct wpa_rwnx_driver_data *drv = priv;
 	struct wpa_rwnx_driver_scan_res *cur, *next;
 
+#ifdef __ZEPHYR__
+	drv->status |= RWNX_EXITING;
+	aicz_drv_ev_lock();
+	drv_ev_exiting = true;
+	aicz_drv_ev_unlock();
+	wpa_rwnx_driver_wait_tx_frame(drv);
+	wpa_rwnx_driver_ev_deinit(drv);
+	eloop_unregister_read_sock(drv->link->sock_recv);
+#else
 	//drv->status |= RWNX_EXITING;
 
 	wpa_rwnx_driver_wait_tx_frame(drv);
 	rtos_semaphore_delete(drv->tx_frame_sem);
+#endif
 	fhost_cntrl_cfgrwnx_link_close(drv->link);
 
 	dl_list_for_each_safe(cur, next, &drv->scan_res,
@@ -1172,10 +1648,12 @@ static void wpa_rwnx_driver_deinit(void *priv)
 	drv_link_send_sock = -1;
 	os_free(drv);
 
+#ifndef __ZEPHYR__
     rtos_queue_delete(wpa_rwnx_driver_queue);
     wpa_rwnx_driver_queue = NULL;
     rtos_task_delete(wpa_rwnx_driver_task_handle);
     wpa_rwnx_driver_task_handle  = NULL;
+#endif
 }
 
 static int *rwnx_init_rates(int *num)
@@ -1903,6 +2381,10 @@ static int wpa_rwnx_driver_send_mlme(void *priv, const u8 *data, size_t data_len
 	}
 	#endif
 	if (fhost_send_80211_frame(drv->fhost_vif_idx, data, data_len, cb, tx_frame) == 0) {
+#ifdef __ZEPHYR__
+		if (tx_frame)
+			wpa_rwnx_driver_tx_slot_abort(tx_frame);
+#endif
 		TRACE_FHOST("[WPA] send_mlme fail\r\n");
 		return -1;
 	}
@@ -1990,6 +2472,11 @@ static int wpa_rwnx_driver_set_ap(void *priv, struct wpa_driver_ap_params *param
 static int wpa_rwnx_driver_stop_ap(void *priv)
 {
 	struct wpa_rwnx_driver_data *drv = priv;
+#ifdef __ZEPHYR__
+	aicz_drv_ev_lock();
+	drv_ev_exiting = true;
+	aicz_drv_ev_unlock();
+#endif
 	drv->status |= RWNX_EXITING;
 
 	fhost_wpa_send_event(FHOST_WPA_DISCONNECTED, NULL, 0, drv->fhost_vif_idx);
@@ -2185,6 +2672,9 @@ static int wpa_rwnx_driver_hapd_send_eapol(void *priv, const u8 *addr, const u8 
 	if (!tx_frame)
 		return -1;
 
+#ifdef __ZEPHYR__
+	wpa_rwnx_driver_tx_complete_slot(wpa_rwnx_driver_tx_slot(tx_frame), ack);
+#else
     #if 1
 	struct wpa_rwnx_driver_msg *event;
 
@@ -2216,6 +2706,7 @@ static int wpa_rwnx_driver_hapd_send_eapol(void *priv, const u8 *addr, const u8 
 		tx_frame->data = NULL;
 	}
     #endif
+#endif
 	return 0;
 }
 

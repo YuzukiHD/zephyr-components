@@ -83,4 +83,26 @@ int aicz_zif_ip_assigned(void *zif);
 int aicz_zif_ip_get(void *zif, uint32_t *ip, uint32_t *mask, uint32_t *gw);
 int aicz_zif_ip_set(void *zif, uint32_t ip, uint32_t mask, uint32_t gw);
 
+/* Private wake descriptors for two L2 filters and the WPA driver event queue. */
+#define AICZ_WAKE_MAX_SLOTS 3U
+void aicz_l2_lock(void);
+void aicz_l2_unlock(void);
+void aicz_drv_ev_lock(void);
+void aicz_drv_ev_unlock(void);
+bool aicz_l2_io_enter(void);
+void aicz_l2_io_exit(void);
+bool aicz_l2_quiesce(int timeout_ms);
+int aicz_l2_wake_fd_open(void);
+bool aicz_wake_select_prepare(int nfds, const uint32_t *rd_bits, const uint32_t *wr_bits,
+			      const uint32_t *ex_bits, int max_fds, int *rep_fd_out,
+			      uint8_t *slots_mask_out, int fds_out[AICZ_WAKE_MAX_SLOTS],
+			      size_t *cnt_out);
+void aicz_wake_select_finish(int rep_fd, uint8_t slots_mask,
+			     const int fds_in[AICZ_WAKE_MAX_SLOTS], size_t cnt_in,
+			     int ready_fds_out[AICZ_WAKE_MAX_SLOTS], size_t *ready_cnt_out);
+int aicz_wake_quiesce_locks(int timeout_ms, void **locks_out, size_t *locked_count);
+void aicz_l2_fd_locks_release(void **locks, size_t count);
+void aicz_wake_close_all(void);
+void aicz_l2_reset(void);
+
 #endif /* AIC_ZIF_H_ */

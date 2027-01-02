@@ -67,6 +67,8 @@ extern void platform_pwr_en_pin_set(bool en);
 static int teardown_chip_locked(void)
 {
     size_t used, peak;
+    void *wake_fd_locks[AICZ_WAKE_MAX_SLOTS] = {0};
+    size_t wake_fd_lock_cnt = 0;
 
     /* stop new SDIO requests and wait for any in-flight SDHC op to release its lock */
     if (!aic_sdio_quiesce(2000)) {
@@ -74,7 +76,22 @@ static int teardown_chip_locked(void)
         AIC_LOG_PRINTF("teardown deferred: SDIO bus quiesce timed out\n");
         return -ETIMEDOUT;
     }
+    /* stop new private wake-socket operations and wait for in-flight send/recv/open/close
+     * to exit their Zephyr fdtable mutex before aborting driver tasks */
+    if (!aicz_l2_quiesce(2000)) {
+        teardown_pending = true;
+        AIC_LOG_PRINTF("teardown deferred: wake socket I/O quiesce timed out\n");
+        return -ETIMEDOUT;
+    }
+    /* Pin the fd locks while aborting tasks so no aborted owner can block close. */
+    if (aicz_wake_quiesce_locks(2000, wake_fd_locks, &wake_fd_lock_cnt) != 0) {
+        teardown_pending = true;
+        AIC_LOG_PRINTF("teardown deferred: wake fd lock quiesce timed out\n");
+        return -ETIMEDOUT;
+    }
     rtos_al_shutdown();
+    aicz_l2_fd_locks_release(wake_fd_locks, wake_fd_lock_cnt);
+    aicz_wake_close_all();
     /* ensure the card interrupt stays disabled after all driver tasks have stopped */
     aic_sdio_irq_off();
     platform_pwr_en_pin_set(false);
@@ -86,6 +103,7 @@ static int teardown_chip_locked(void)
                    (unsigned int)(used / 1024), (unsigned int)(peak / 1024));
     /* the static data of the driver as it was at the boot, then the memory back to the arena */
     aic_state_reset();
+    aicz_l2_reset();
     wifi_started = false;
     p2p_active = false;
     teardown_pending = false;

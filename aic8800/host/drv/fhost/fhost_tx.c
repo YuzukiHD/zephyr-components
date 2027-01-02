@@ -1283,9 +1283,19 @@ static void fhost_tx_req(net_if_t *net_if, net_buf_tx_t *net_buf, enum fhost_tx_
 
         if (co_ntohs(host->ethertype) == LLC_ETHERTYPE_IP)
         {
+#ifdef __ZEPHYR__
+            if (temp_pbuf->len >= sizeof(*eth_hdr) + 2) {
+                // Read DSCP field in the IP header to determine TID (2nd byte after the header)
+                uint8_t dscp = *((uint8_t *)(eth_hdr + 1) + 1) & 0xFC;
+                host->tid = dscp >> 5;
+            } else {
+                host->tid = 0;
+            }
+#else
             // Read DSCP field in the IP header to determine TID (2nd byte after the header)
             uint8_t dscp = *((uint8_t *)(eth_hdr + 1) + 1) & 0xFC;
             host->tid = dscp >> 5;
+#endif
         }
         else if (co_ntohs(host->ethertype) == LLC_ETHERTYPE_EAP_T)
         {

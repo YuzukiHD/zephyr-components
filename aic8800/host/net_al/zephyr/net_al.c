@@ -28,14 +28,27 @@
 #error "the network layer passes packet buffers to the transmit path without a copy"
 #endif
 
-#define NX_NB_L2_FILTER 2
+#define NX_NB_L2_FILTER NET_L2_MAX_FILTERS
+#define L2_RX_QUEUE_MAX 16U
+
+struct l2_rx_frame
+{
+    struct l2_rx_frame *next;
+    uint16_t len;
+    uint8_t data[];
+};
 
 struct l2_filter_tag
 {
+    bool in_use;
+    bool rx_enabled;
+    bool wake_pending;
     net_if_t *net_if;
     int sock;
-    struct fhost_cntrl_link *link;
     uint16_t ethertype;
+    struct l2_rx_frame *q_head;
+    struct l2_rx_frame *q_tail;
+    uint8_t q_count;
 };
 
 static struct l2_filter_tag l2_filter[NX_NB_L2_FILTER] = {0};
@@ -526,7 +539,7 @@ int net_l2_send(net_if_t *net_if, const uint8_t *data, int data_len, uint16_t et
 
     p_buf = pbuf_alloc(PBUF_TRANSPORT, data_len, PBUF_RAM);
     if (p_buf == NULL)
-        return 0;
+        return -1;
     memcpy(p_buf->payload, data, data_len);
 
     if (dst_addr)
@@ -571,76 +584,298 @@ int net_l2_send(net_if_t *net_if, const uint8_t *data, int data_len, uint16_t et
     return res;
 }
 
+static void l2_rx_queue_free(struct l2_rx_frame *head)
+{
+    while (head != NULL)
+    {
+        struct l2_rx_frame *next = head->next;
+        rtos_free(head);
+        head = next;
+    }
+}
+
 int net_l2_socket_create(net_if_t *net_if, uint16_t ethertype)
 {
     struct l2_filter_tag *filter = NULL;
-    int i;
-    struct fhost_cntrl_link *link;
+    int sock = -1;
+    size_t i;
 
-    /* First find free filter and check that socket for this ethertype/net_if couple
-       doesn't already exists */
+    if (net_if == NULL)
+        return -1;
+
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return -1;
+    }
+
+    /* First find free filter and check that an active socket for this
+       ethertype/net_if couple doesn't already exist */
     for (i = 0; i < NX_NB_L2_FILTER; i++)
     {
-        if ((l2_filter[i].net_if == net_if) &&
+        if (l2_filter[i].in_use && l2_filter[i].rx_enabled &&
+            (l2_filter[i].net_if == net_if) &&
             (l2_filter[i].ethertype == ethertype))
         {
-            return -1;
+            goto out_err;
         }
-        else if ((filter == NULL) && (l2_filter[i].net_if == NULL))
+        else if ((filter == NULL) && !l2_filter[i].in_use)
         {
             filter = &l2_filter[i];
         }
     }
 
     if (!filter)
-        return -1;
+        goto out_err;
 
-    // Open link with cntrl task to send cfgrwnx commands and retrieve events
-    link = fhost_cntrl_cfgrwnx_link_open();
-    if (link == NULL)
-        return -1;
+    sock = aicz_l2_wake_fd_open();
+    if (sock < 0)
+        goto out_err;
 
-    filter->link = link;
-    filter->sock = link->sock_recv;
-    if (filter->sock == -1)
-        return -1;
-
+    filter->in_use = true;
+    filter->rx_enabled = true;
+    filter->wake_pending = false;
     filter->net_if = net_if;
     filter->ethertype = ethertype;
+    filter->sock = sock;
+    filter->q_head = NULL;
+    filter->q_tail = NULL;
+    filter->q_count = 0;
 
-    return filter->sock;
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+    return sock;
+
+out_err:
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+    return -1;
 }
 
 int net_l2_socket_delete(int sock)
 {
-    int i;
+    struct l2_rx_frame *drop_head = NULL;
+    int close_fd = -1;
+    int rc = -1;
+    size_t i;
 
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return -1;
+    }
     for (i = 0; i < NX_NB_L2_FILTER; i++)
     {
-        if ((l2_filter[i].net_if != NULL) &&
-            (l2_filter[i].sock == sock))
+        if (l2_filter[i].in_use && (l2_filter[i].sock == sock))
         {
+            drop_head = l2_filter[i].q_head;
+            close_fd = l2_filter[i].sock;
+
+            l2_filter[i].in_use = false;
+            l2_filter[i].rx_enabled = false;
+            l2_filter[i].wake_pending = false;
             l2_filter[i].net_if = NULL;
-            fhost_cntrl_cfgrwnx_link_close(l2_filter[i].link);
+            l2_filter[i].ethertype = 0;
             l2_filter[i].sock = -1;
-            return 0;
+            l2_filter[i].q_head = NULL;
+            l2_filter[i].q_tail = NULL;
+            l2_filter[i].q_count = 0;
+
+            if (close_fd >= 0)
+                close(close_fd);
+            rc = 0;
+            break;
         }
     }
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+    l2_rx_queue_free(drop_head);
+    return rc;
+}
 
-    return -1;
+void net_l2_socket_mark_dead(int sock)
+{
+    struct l2_rx_frame *drop_head = NULL;
+    size_t i;
+
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return;
+    }
+    for (i = 0; i < NX_NB_L2_FILTER; i++)
+    {
+        if (l2_filter[i].in_use && (l2_filter[i].sock == sock))
+        {
+            drop_head = l2_filter[i].q_head;
+            l2_filter[i].rx_enabled = false;
+            l2_filter[i].wake_pending = false;
+            l2_filter[i].net_if = NULL;
+            l2_filter[i].ethertype = 0;
+            l2_filter[i].q_head = NULL;
+            l2_filter[i].q_tail = NULL;
+            l2_filter[i].q_count = 0;
+            break;
+        }
+    }
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+    l2_rx_queue_free(drop_head);
+}
+
+void net_l2_socket_flush_if_unarmed(int sock)
+{
+    struct l2_rx_frame *drop_head = NULL;
+    uint8_t dropped = 0;
+    uint16_t ethertype = 0;
+    size_t i;
+
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return;
+    }
+    for (i = 0; i < NX_NB_L2_FILTER; i++)
+    {
+        if (l2_filter[i].in_use && (l2_filter[i].sock == sock))
+        {
+            if (!l2_filter[i].wake_pending)
+            {
+                drop_head = l2_filter[i].q_head;
+                dropped = l2_filter[i].q_count;
+                ethertype = l2_filter[i].ethertype;
+                l2_filter[i].q_head = NULL;
+                l2_filter[i].q_tail = NULL;
+                l2_filter[i].q_count = 0;
+            }
+            break;
+        }
+    }
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+
+    if (drop_head != NULL)
+    {
+        l2_rx_queue_free(drop_head);
+        AIC_LOG_PRINTF("l2: flush %u frames sock=%d ethertype=0x%04x\n",
+                       (unsigned int)dropped, sock, (unsigned int)ethertype);
+    }
+}
+
+int net_l2_socket_dequeue(int sock, uint8_t *buf, size_t buf_size,
+                          size_t *out_len, bool *has_more, bool *wake_armed)
+{
+    struct l2_rx_frame *frame = NULL;
+    int rc = -1;
+    size_t i;
+
+    if (has_more != NULL)
+        *has_more = false;
+    if (wake_armed != NULL)
+        *wake_armed = false;
+    if (out_len != NULL)
+        *out_len = 0;
+    if (buf == NULL || out_len == NULL)
+        return -1;
+
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return -1;
+    }
+    for (i = 0; i < NX_NB_L2_FILTER; i++)
+    {
+        if (l2_filter[i].in_use && l2_filter[i].rx_enabled &&
+            (l2_filter[i].sock == sock))
+        {
+            frame = l2_filter[i].q_head;
+            if (frame == NULL)
+                break;
+
+            l2_filter[i].q_head = frame->next;
+            if (l2_filter[i].q_head == NULL)
+                l2_filter[i].q_tail = NULL;
+            if (l2_filter[i].q_count > 0)
+                l2_filter[i].q_count--;
+
+            if (l2_filter[i].q_head != NULL)
+            {
+                uint8_t wake = 1;
+                ssize_t wn;
+
+                if (has_more != NULL)
+                    *has_more = true;
+                wn = send(l2_filter[i].sock, &wake, 1, MSG_DONTWAIT);
+                if (wn == 1)
+                {
+                    l2_filter[i].wake_pending = true;
+                    if (wake_armed != NULL)
+                        *wake_armed = true;
+                }
+                else
+                {
+                    l2_filter[i].wake_pending = false;
+                    if (wake_armed != NULL)
+                        *wake_armed = false;
+                }
+            }
+            else
+            {
+                l2_filter[i].wake_pending = false;
+            }
+            break;
+        }
+    }
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
+
+    if (frame == NULL)
+        return -1;
+
+    if (frame->len <= buf_size)
+    {
+        memcpy(buf, frame->data, frame->len);
+        *out_len = frame->len;
+        rc = 0;
+    }
+    else
+    {
+        rc = -2;
+    }
+    rtos_free(frame);
+    return rc;
 }
 
 err_t net_eth_receive(unsigned char *pdata, unsigned short len, net_if_t *netif)
 {
     struct l2_filter_tag *filter = NULL;
-    struct mac_eth_hdr *ethhdr = (struct mac_eth_hdr *)pdata;
-    uint16_t ethertype = ntohs(ethhdr->type);
-    uint8_t *payload;
-    int i;
+    struct mac_eth_hdr *ethhdr;
+    struct l2_rx_frame *frame;
+    uint16_t ethertype;
+    size_t i;
 
+    if (pdata == NULL || netif == NULL ||
+        len < sizeof(*ethhdr) || len > L2_PACKET_MAX_FRAME_LEN)
+        return -1;
+
+    ethhdr = (struct mac_eth_hdr *)pdata;
+    ethertype = ntohs(ethhdr->type);
+
+    aicz_l2_lock();
+    if (!aicz_l2_io_enter())
+    {
+        aicz_l2_unlock();
+        return -1;
+    }
     for (i = 0; i < NX_NB_L2_FILTER; i++)
     {
-        if ((l2_filter[i].net_if == netif) &&
+        if (l2_filter[i].in_use && l2_filter[i].rx_enabled &&
+            (l2_filter[i].net_if == netif) &&
             (l2_filter[i].ethertype == ethertype))
         {
             filter = &l2_filter[i];
@@ -648,20 +883,48 @@ err_t net_eth_receive(unsigned char *pdata, unsigned short len, net_if_t *netif)
         }
     }
 
-    if (!filter)
-        return -1;
-
-    if (send(filter->link->sock_send, pdata, len, 0) < 0)
+    if (!filter || filter->q_count >= L2_RX_QUEUE_MAX)
     {
-        AIC_LOG_PRINTF("Err: %s len %d\n", __func__, len);
+        aicz_l2_io_exit();
+        aicz_l2_unlock();
         return -1;
     }
 
-    payload = &pdata[sizeof(*ethhdr)];
-    len -= sizeof(*ethhdr);
-    extern void fhost_wpa_rx_eapol(uint8_t *src, uint16_t len, uint8_t *buf);
-    fhost_wpa_rx_eapol((uint8_t *)ethhdr->sa.array, len, payload);
+    frame = (struct l2_rx_frame *)rtos_malloc(sizeof(*frame) + len);
+    if (frame == NULL)
+    {
+        aicz_l2_io_exit();
+        aicz_l2_unlock();
+        return -1;
+    }
+    frame->next = NULL;
+    frame->len = len;
+    memcpy(frame->data, pdata, len);
 
+    if (!filter->wake_pending)
+    {
+        uint8_t wake = 1;
+        ssize_t wn = send(filter->sock, &wake, 1, MSG_DONTWAIT);
+        if (wn != 1)
+        {
+            aicz_l2_io_exit();
+            aicz_l2_unlock();
+            rtos_free(frame);
+            AIC_LOG_PRINTF("Err: %s wake fail len %u\n", __func__, (unsigned int)len);
+            return -1;
+        }
+        filter->wake_pending = true;
+    }
+
+    if (filter->q_tail != NULL)
+        filter->q_tail->next = frame;
+    else
+        filter->q_head = frame;
+    filter->q_tail = frame;
+    filter->q_count++;
+
+    aicz_l2_io_exit();
+    aicz_l2_unlock();
     return ERR_OK;
 }
 

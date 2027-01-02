@@ -18,6 +18,8 @@
 #include <zephyr/net/socket.h>
 #include <zephyr/sys/byteorder.h>
 
+#include "aic_zif.h"
+
 /* constants and layouts of compat/lwip/sockets.h */
 #define C_AF_INET	2
 #define C_SOL_SOCKET	0xfff
@@ -281,6 +283,10 @@ int select(int nfds, struct c_fd_set *rd, struct c_fd_set *wr, struct c_fd_set *
 	struct zsock_timeval ztv;
 	struct c_fd_set *in[3] = {rd, wr, ex};
 	zsock_fd_set *zs[3] = {&zr, &zw, &ze};
+	int mux_fds[AICZ_WAKE_MAX_SLOTS], ready_fds[AICZ_WAKE_MAX_SLOTS], rep_fd;
+	size_t mux_cnt, ready_cnt;
+	uint8_t mask;
+	bool mux;
 	int ret;
 
 	for (int i = 0; i < 3; i++) {
@@ -291,11 +297,25 @@ int select(int nfds, struct c_fd_set *rd, struct c_fd_set *wr, struct c_fd_set *
 			}
 		}
 	}
+	/* Share one poll entry between the private wake fds. The control and
+	 * driver link sockets still fit alongside it with the default poll limit.
+	 */
+	mux = rd && aicz_wake_select_prepare(nfds, rd->bits, wr ? wr->bits : NULL,
+					     ex ? ex->bits : NULL, C_FD_SETSIZE, &rep_fd,
+					     &mask, mux_fds, &mux_cnt);
+	if (mux) {
+		for (size_t i = 1; i < mux_cnt; i++) {
+			ZSOCK_FD_CLR(mux_fds[i], &zr);
+		}
+	}
 	if (tv != NULL) {
 		ztv.tv_sec = tv->tv_sec;
 		ztv.tv_usec = tv->tv_usec;
 	}
 	ret = zsock_select(nfds, rd ? &zr : NULL, wr ? &zw : NULL, ex ? &ze : NULL, tv ? &ztv : NULL);
+	if (mux) {
+		aicz_wake_select_finish(rep_fd, mask, mux_fds, mux_cnt, ready_fds, &ready_cnt);
+	}
 	if (ret < 0) {
 		return ret;
 	}
@@ -309,6 +329,18 @@ int select(int nfds, struct c_fd_set *rd, struct c_fd_set *wr, struct c_fd_set *
 				in[i]->bits[fd / 32] |= 1UL << (fd % 32);
 			}
 		}
+	}
+	if (mux) {
+		if (ZSOCK_FD_ISSET(rep_fd, &zr)) {
+			rd->bits[rep_fd / 32] &= ~BIT(rep_fd % 32);
+			ret--;
+		}
+		for (size_t i = 0; i < ready_cnt; i++) {
+			int fd = ready_fds[i];
+
+			rd->bits[fd / 32] |= BIT(fd % 32);
+		}
+		ret += (int)ready_cnt;
 	}
 
 	return ret;

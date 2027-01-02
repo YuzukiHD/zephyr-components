@@ -781,10 +781,25 @@ int wlan_start_ap(struct aic_ap_cfg *user_cfg)
     struct fhost_vif_tag *fhost_vif;
 
 retry:
-    AIC_LOG_PRINTF("%s ssid:%s pw:%s band:%d type:%d ch:%d hid:%d max_inactive:%d he:%d acs:%d bcn:%d security:%d sta:%d\n",
-        __func__, user_cfg->aic_ap_ssid.array, user_cfg->aic_ap_passwd.array, user_cfg->band, user_cfg->type,
-        user_cfg->channel, user_cfg->hidden_ssid, user_cfg->max_inactivity, user_cfg->enable_he, user_cfg->enable_acs,
-        user_cfg->bcn_interval, user_cfg->sercurity_type, user_cfg->sta_num);
+    {
+        size_t log_ssid_len = user_cfg->aic_ap_ssid.length;
+        size_t log_i;
+
+        if (log_ssid_len > sizeof(user_cfg->aic_ap_ssid.array)) {
+            log_ssid_len = sizeof(user_cfg->aic_ap_ssid.array);
+        }
+        for (log_i = 0; log_i < log_ssid_len; log_i++) {
+            if (user_cfg->aic_ap_ssid.array[log_i] == '\0') {
+                log_ssid_len = log_i;
+                break;
+            }
+        }
+        AIC_LOG_PRINTF("%s ssid:%.*s pw_len:%u band:%d type:%d ch:%d hid:%d max_inactive:%d he:%d acs:%d bcn:%d security:%d sta:%d\n",
+            __func__, (int)log_ssid_len, (const char *)user_cfg->aic_ap_ssid.array,
+            (unsigned int)user_cfg->aic_ap_passwd.length, user_cfg->band, user_cfg->type,
+            user_cfg->channel, user_cfg->hidden_ssid, user_cfg->max_inactivity, user_cfg->enable_he, user_cfg->enable_acs,
+            user_cfg->bcn_interval, user_cfg->sercurity_type, user_cfg->sta_num);
+    }
 
     if (softap_started) {
         AIC_LOG_PRINTF("AP already started\r\n");

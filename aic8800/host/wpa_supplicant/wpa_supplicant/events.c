@@ -2912,8 +2912,14 @@ static void wpa_supplicant_event_assoc(struct wpa_supplicant *wpa_s,
 				wpa_s, wpa_s->pending_eapol_rx_src,
 				wpabuf_head(wpa_s->pending_eapol_rx),
 				wpabuf_len(wpa_s->pending_eapol_rx));
+#ifdef __ZEPHYR__
+		} else {
+			aic_dbg("!!! pending_eapol_rx DISCARDED (age >= 200ms or bssid mismatch)\r\n");
+		}
+#else
 		}
 		aic_dbg("!!! pending_eapol_rx DISCARDED (age > 200ms or bssid mismatch)\r\n");
+#endif
 			wpabuf_free(wpa_s->pending_eapol_rx);
 		wpa_s->pending_eapol_rx = NULL;
 	}

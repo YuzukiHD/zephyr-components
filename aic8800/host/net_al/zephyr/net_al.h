@@ -402,6 +402,14 @@ int net_l2_socket_create(net_if_t *net_if, uint16_t ethertype);
  **/
 int net_l2_socket_delete(int sock);
 
+#define L2_PACKET_MAX_FRAME_LEN 1600U
+#define NET_L2_MAX_FILTERS      2U
+
+int net_l2_socket_dequeue(int sock, uint8_t *buf, size_t buf_size,
+                          size_t *out_len, bool *has_more, bool *wake_armed);
+void net_l2_socket_flush_if_unarmed(int sock);
+void net_l2_socket_mark_dead(int sock);
+
 /**
  ****************************************************************************************
  * @brief Start DHCP procedure on a given interface
